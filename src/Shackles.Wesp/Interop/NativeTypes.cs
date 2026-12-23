@@ -4,6 +4,8 @@ namespace Shackles.Wesp.Interop;
 
 internal enum NativeTokenInformationClass
 {
+    TokenUser = 1,
+    TokenElevation = 20,
     TokenIntegrityLevel = 25
 }
 
@@ -18,6 +20,12 @@ internal struct NativeSidAndAttributes
 internal struct NativeTokenMandatoryLabel
 {
     internal NativeSidAndAttributes Label;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeTokenUser
+{
+    internal NativeSidAndAttributes User;
 }
 
 internal enum EspComparisonType
@@ -169,6 +177,7 @@ internal enum EspVariantType
 [Flags]
 internal enum ProcessAccessRights : uint
 {
+    CreateProcess = 0x00000080,
     QueryLimitedInformation = 0x00001000,
     Synchronize = 0x00100000
 }
@@ -176,7 +185,8 @@ internal enum ProcessAccessRights : uint
 [Flags]
 internal enum ProcessCreationFlags : uint
 {
-    Suspended = 0x00000004
+    Suspended = 0x00000004,
+    ExtendedStartupInfoPresent = 0x00080000
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -272,8 +282,16 @@ internal struct NativeProcessCreateConfig
     [FieldOffset(WespAbiV100.ProcessCreateNewProcessProperties)] internal nint NewProcessProperties;
     [FieldOffset(WespAbiV100.ProcessCreateImageFileObjectFilter)] internal nint ImageFileObjectFilter;
     [FieldOffset(WespAbiV100.ProcessCreateImageFileObjectType)] internal int ImageFileObjectType;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadIncludeInNotification)]
+    internal int CreatingThreadIncludeInNotification;
     [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessFilter)]
     internal nint CreatingThreadOwningProcessFilter;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessIncludeInNotification)]
+    internal int CreatingThreadOwningProcessIncludeInNotification;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessPropertiesCount)]
+    internal uint CreatingThreadOwningProcessPropertiesCount;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessProperties)]
+    internal nint CreatingThreadOwningProcessProperties;
 }
 
 // Every filesystem event used here begins with ESP_IO_OPERATION_CONFIG.
@@ -384,6 +402,14 @@ internal struct NativeProcessInfoIdentity
     [FieldOffset(WespAbiV100.ProcessInfoPropertyQuery)] internal NativePropertyQuery ProcessQuery;
 }
 
+[StructLayout(LayoutKind.Explicit, Size = WespAbiV100.ProcessCreateParametersSize)]
+internal struct NativeProcessCreateParameters
+{
+    [FieldOffset(0)] internal NativeProcessInfoIdentity Process;
+    [FieldOffset(WespAbiV100.ProcessCreateParametersCreatingThreadOwningProcessInfo)]
+    internal nint CreatingThreadOwningProcessInfo;
+}
+
 [StructLayout(LayoutKind.Explicit, Size = WespAbiV100.IoOperationIdentitySize)]
 internal struct NativeIoOperationIdentity
 {
@@ -440,6 +466,13 @@ internal struct NativeStartupInfo
     internal nint StandardInput;
     internal nint StandardOutput;
     internal nint StandardError;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStartupInfoEx
+{
+    internal NativeStartupInfo StartupInfo;
+    internal nint AttributeList;
 }
 
 [StructLayout(LayoutKind.Sequential)]

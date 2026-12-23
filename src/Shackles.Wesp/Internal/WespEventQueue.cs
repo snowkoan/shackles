@@ -7,11 +7,13 @@ internal sealed class WespEventQueue : IDisposable
 {
     private const int MaximumRetainedActivities = 200;
     private const int MaximumArmedNotifications = 4;
+    private const int HResultOperationAborted = unchecked((int)0x800703E3);
 
     private readonly object _gate = new();
     private readonly Dictionary<Guid, WespRuleActivityDescriptor> _rules = [];
     private readonly List<WespActivity> _activities = [];
     private readonly List<nint> _notifications = [];
+    private readonly WespActivityCaptureHealth _health = new();
     private readonly NativeEventQueueNotificationCallback _notificationCallback;
     private readonly NativeEventQueueStateChangeCallback _stateChangeCallback;
     private readonly bool _canDecodeProcessDetails;
@@ -50,7 +52,7 @@ internal sealed class WespEventQueue : IDisposable
         {
             lock (_gate)
             {
-                return _captureStatus;
+                return _health.Describe(_captureStatus);
             }
         }
     }
@@ -163,6 +165,10 @@ internal sealed class WespEventQueue : IDisposable
             Check(
                 NativeMethods.EspArmEventNotification(_queue, notification),
                 "WESP could not arm an activity notification.");
+            lock (_gate)
+            {
+                _health.RecordNotificationBufferArmed();
+            }
         }
     }
 
@@ -191,7 +197,7 @@ internal sealed class WespEventQueue : IDisposable
             if (notification.Version != EspEventNotificationVersion.Version1 ||
                 notification.NotificationData == 0)
             {
-                SetCaptureStatus(
+                RecordDecodeFailure(
                     "WESP returned an unsupported activity notification layout.");
                 return;
             }
@@ -213,8 +219,15 @@ internal sealed class WespEventQueue : IDisposable
                 _rules.TryGetValue(header.RuleId, out descriptor);
             }
 
-            if (descriptor is not null &&
-                IsExpectedAction(header.RuleAction, descriptor.ActivityKind))
+            if (descriptor is null ||
+                !IsExpectedAction(header.RuleAction, descriptor.ActivityKind))
+            {
+                lock (_gate)
+                {
+                    _health.RecordUnmatchedNotification();
+                }
+            }
+            else
             {
                 var observedAt = DateTimeOffset.Now;
                 if (_canDecodeProcessDetails)
@@ -237,7 +250,7 @@ internal sealed class WespEventQueue : IDisposable
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            SetCaptureStatus(
+            RecordDecodeFailure(
                 $"WESP activity could not be decoded: {exception.Message}");
         }
         finally
@@ -250,6 +263,10 @@ internal sealed class WespEventQueue : IDisposable
             {
                 shouldRearm = !_closing && completeResult >= 0;
                 queue = _queue;
+                if (IsBufferLoss(completeResult, _closing))
+                {
+                    _health.RecordCompletionFailure();
+                }
             }
 
             if (shouldRearm)
@@ -257,16 +274,13 @@ internal sealed class WespEventQueue : IDisposable
                 var armResult = NativeMethods.EspArmEventNotification(
                     queue,
                     notificationPointer);
-                if (armResult < 0)
+                lock (_gate)
                 {
-                    SetCaptureStatus(
-                        "WESP activity capture stopped because a notification could not be rearmed.");
+                    if (IsBufferLoss(armResult, _closing))
+                    {
+                        _health.RecordRearmFailure();
+                    }
                 }
-            }
-            else if (completeResult < 0)
-            {
-                SetCaptureStatus(
-                    "WESP activity capture stopped because a notification could not be completed.");
             }
         }
     }
@@ -278,26 +292,46 @@ internal sealed class WespEventQueue : IDisposable
     {
         try
         {
-            if (context == 0 ||
-                GCHandle.FromIntPtr(context).Target is not WespEventQueue instance)
+            if (context != 0 &&
+                GCHandle.FromIntPtr(context).Target is WespEventQueue instance)
             {
-                return;
+                instance.HandleStateChange(state);
             }
-
-            instance.SetCaptureStatus(instance.WithProcessDetailAvailability(state switch
-            {
-                EspEventQueueState.Full =>
-                    "The WESP activity queue is full; some entries may be missing.",
-                EspEventQueueState.MemoryThresholdExceeded =>
-                    "The WESP activity queue is under memory pressure; some entries may be missing.",
-                EspEventQueueState.Recovered =>
-                    "WESP activity capture recovered; earlier entries may be missing.",
-                _ => "Listening for delayed, best-effort WESP activity."
-            }));
         }
         catch
         {
             // Exceptions must never unwind through a native WESP callback.
+        }
+    }
+
+    private void HandleStateChange(EspEventQueueState state)
+    {
+        var status = WithProcessDetailAvailability(state switch
+        {
+            EspEventQueueState.Full =>
+                "The WESP activity queue is full; some entries may be missing.",
+            EspEventQueueState.MemoryThresholdExceeded =>
+                "The WESP activity queue is under memory pressure; some entries may be missing.",
+            EspEventQueueState.Recovered =>
+                "WESP activity capture recovered; earlier entries may be missing.",
+            _ => "Listening for delayed, best-effort WESP activity."
+        });
+        lock (_gate)
+        {
+            if (state is EspEventQueueState.Full or EspEventQueueState.MemoryThresholdExceeded)
+            {
+                _health.RecordQueuePressure();
+            }
+
+            _captureStatus = status;
+        }
+    }
+
+    private void RecordDecodeFailure(string detail)
+    {
+        lock (_gate)
+        {
+            _health.RecordDecodeFailure(detail);
         }
     }
 
@@ -367,6 +401,8 @@ internal sealed class WespEventQueue : IDisposable
         var disconnectResult = 0;
         if (_connected && queue != 0)
         {
+            // Disconnect waits for in-flight callbacks, so the buffers and the
+            // callback context may be freed after it returns.
             disconnectResult = NativeMethods.EspDisconnectEventQueue(queue);
         }
 
@@ -387,6 +423,7 @@ internal sealed class WespEventQueue : IDisposable
         }
 
         _connected = false;
+
         var closeResult = 0;
         if (queue != 0)
         {
@@ -397,6 +434,24 @@ internal sealed class WespEventQueue : IDisposable
                 // the HRESULT. Never retry an operation with this handle.
                 _queue = 0;
             }
+        }
+
+        if (closeResult < 0)
+        {
+            // WESP may still own the armed buffers and call back with this
+            // context, so both stay allocated for the life of the process.
+            lock (_gate)
+            {
+                _disposed = true;
+                _disposeInProgress = false;
+                _captureStatus =
+                    "WESP activity capture stopped, but WESP reported a queue-close error; its buffers remain allocated until Shackles exits.";
+            }
+
+            return WespException.FromHResult(
+                WespOperation.CloseSession,
+                closeResult,
+                "WESP reported an error while closing the activity queue.");
         }
 
         foreach (var notification in _notifications)
@@ -416,19 +471,14 @@ internal sealed class WespEventQueue : IDisposable
             _disposeInProgress = false;
         }
 
-        if (closeResult < 0)
-        {
-            SetCaptureStatus(
-                "WESP activity capture stopped, but WESP reported a queue-close error.");
-            return WespException.FromHResult(
-                WespOperation.CloseSession,
-                closeResult,
-                "WESP reported an error while closing the activity queue.");
-        }
-
         SetCaptureStatus("WESP activity capture stopped.");
         return null;
     }
+
+    // WESP aborts a completion or rearm that races with disconnect; that buffer
+    // is being released anyway, so it is not lost capture.
+    internal static bool IsBufferLoss(int hresult, bool closing) =>
+        hresult < 0 && !(closing && hresult == HResultOperationAborted);
 
     private static bool IsExpectedAction(
         EspRuleAction ruleAction,

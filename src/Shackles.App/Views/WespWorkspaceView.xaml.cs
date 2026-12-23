@@ -25,7 +25,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
     private readonly ObservableCollection<WespResourceRuleDraft> _registryRules = [];
     private readonly ObservableCollection<string> _blockedChildExecutables = [];
     private readonly DispatcherTimer _sessionRefreshTimer;
-    private IReadOnlyList<SessionActivityRow> _activityRows = [];
+    private SessionActivityRow[] _activityRows = [];
     private ActivityLogContext? _activityLogContext;
     private WespSupportInfo? _support;
     private WespSession? _session;
@@ -164,6 +164,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         WespAvailability.ClientLibraryInvalid => "WESP client DLL is invalid",
         WespAvailability.ClientLibraryArchitectureNotSupported => "WESP client DLL must be x64",
         WespAvailability.ClientLibraryLoadFailed => "WESP client DLL could not load",
+        WespAvailability.ClientLibraryRestartRequired => "Restart Shackles to use the new WESP client DLL",
         WespAvailability.RequiredExportMissing => "WESP client APIs are missing",
         _ => "WESP support is unavailable"
     };
@@ -669,36 +670,23 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             return false;
         }
 
-        string? workingDirectory = null;
-        if (!string.IsNullOrWhiteSpace(WorkingDirectoryTextBox.Text))
+        if (!AcceptNormalizedInput(
+                WorkingDirectoryTextBox,
+                NormalizeWorkingDirectoryInput(WorkingDirectoryTextBox.Text, out var workingDirectory)))
         {
-            try
-            {
-                workingDirectory = Path.GetFullPath(
-                    WorkingDirectoryTextBox.Text.Trim());
-            }
-            catch (Exception exception)
-            {
-                ShowNotice(
-                    $"The working directory is invalid: {exception.Message}");
-                WorkingDirectoryTextBox.Focus();
-                return false;
-            }
+            return false;
+        }
 
-            if (!Directory.Exists(workingDirectory))
-            {
-                ShowNotice("The working directory does not exist.");
-                WorkingDirectoryTextBox.Focus();
-                return false;
-            }
-
+        if (workingDirectory is not null)
+        {
             WorkingDirectoryTextBox.Text = workingDirectory;
         }
 
         launchOptions = new WespLaunchOptions(
             executablePath,
             arguments,
-            workingDirectory);
+            workingDirectory,
+            LaunchElevated: LaunchElevatedCheckBox.IsChecked == true);
         return true;
     }
 
@@ -795,6 +783,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         RootExecutableTextBox.Clear();
         ArgumentsTextBox.Clear();
         WorkingDirectoryTextBox.Clear();
+        LaunchElevatedCheckBox.IsChecked = false;
         _runningSessionProcessCount = 0;
         MemberProcessList.ItemsSource = Array.Empty<string>();
         _activityLogContext = null;
@@ -939,6 +928,11 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             {
                 summary +=
                     " The blocking session started with no processes and remains active so you can try again.";
+            }
+
+            if (sessionWasCreated && session.Warnings.Count != 0)
+            {
+                summary += " " + string.Join(" ", session.Warnings);
             }
 
             RefreshSessionDetails(showProcessNotice: false);
@@ -1110,7 +1104,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         }
     }
 
-    private void SetActivityRows(IReadOnlyList<SessionActivityRow> rows)
+    private void SetActivityRows(SessionActivityRow[] rows)
     {
         _activityRows = rows;
         if (SessionActivityList.ItemsSource is not IEnumerable<SessionActivityRow> currentRows ||
@@ -1119,13 +1113,13 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             SessionActivityList.ItemsSource = rows;
         }
 
-        ActivityCountText.Text = rows.Count == 1
+        ActivityCountText.Text = rows.Length == 1
             ? "1 EVENT"
-            : $"{rows.Count.ToString(CultureInfo.InvariantCulture)} EVENTS";
-        SaveActivityLogButton.IsEnabled = !_isBusy && rows.Count != 0;
+            : $"{rows.Length.ToString(CultureInfo.InvariantCulture)} EVENTS";
+        SaveActivityLogButton.IsEnabled = !_isBusy && rows.Length != 0;
     }
 
-    private static SessionActivityRow CreateActivityRow(WespActivity activity)
+    internal static SessionActivityRow CreateActivityRow(WespActivity activity)
     {
         var processName = string.IsNullOrWhiteSpace(activity.ProcessName)
             ? "Unknown process"
@@ -1147,12 +1141,15 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             activity.ProcessId,
             targetPath,
             activity.ConfiguredPath ?? string.Empty,
-            activity.EventId);
+            activity.EventId,
+            activity.ProcessRole,
+            string.IsNullOrWhiteSpace(activity.CreatorProcessName) ? null : activity.CreatorProcessName,
+            activity.CreatorProcessId);
     }
 
     private void SaveActivityLog_Click(object sender, RoutedEventArgs e)
     {
-        if (_isBusy || _activityRows.Count == 0)
+        if (_isBusy || _activityRows.Length == 0)
         {
             return;
         }
@@ -1180,8 +1177,8 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
 
             SaveActivityLog(dialog.FileName);
             ShowNotice(
-                $"Saved {_activityRows.Count.ToString(CultureInfo.InvariantCulture)} activity " +
-                $"{(_activityRows.Count == 1 ? "event" : "events")} to {dialog.FileName}.");
+                $"Saved {_activityRows.Length.ToString(CultureInfo.InvariantCulture)} activity " +
+                $"{(_activityRows.Length == 1 ? "event" : "events")} to {dialog.FileName}.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -1197,23 +1194,77 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
 
     private void SaveActivityLog(string path)
     {
-        using var stream = new FileStream(
+        var rows = _activityRows;
+        var context = _activityLogContext;
+        var captureStatus = ActivityCaptureStatusText.Text;
+        WriteFileAtomically(
             path,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.Read);
-        using var writer = new StreamWriter(
-            stream,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            writer => WriteActivityLog(writer, rows, context, captureStatus, DateTimeOffset.Now));
+    }
 
+    // Writing in place would truncate an existing log before the new one is
+    // complete, so a failure part-way through would lose both.
+    internal static void WriteFileAtomically(string path, Action<TextWriter> write)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath) ??
+                        throw new IOException($"The folder for '{fullPath}' could not be determined.");
+        var temporaryPath = Path.Combine(
+            directory,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var stream = new FileStream(
+                       temporaryPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None))
+            using (var writer = new StreamWriter(
+                       stream,
+                       new UTF8Encoding(encoderShouldEmitUTF8Identifier: true)))
+            {
+                write(writer);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporaryPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                File.Delete(temporaryPath);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // The original failure is more useful than a leftover temporary file.
+            }
+
+            throw;
+        }
+    }
+
+    internal static void WriteActivityLog(
+        TextWriter writer,
+        IReadOnlyList<SessionActivityRow> rows,
+        ActivityLogContext? context,
+        string? captureStatus,
+        DateTimeOffset exportedAt)
+    {
         WriteTsvRow(writer, "Shackles WESP Blocking session activity");
-        WriteTsvRow(writer, "Format version", "1");
+        WriteTsvRow(writer, "Format version", "3");
         WriteTsvRow(
             writer,
             "Exported",
-            DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture));
+            exportedAt.ToString("O", CultureInfo.InvariantCulture));
+        if (!string.IsNullOrWhiteSpace(captureStatus))
+        {
+            WriteTsvRow(writer, "Activity capture", captureStatus);
+        }
 
-        if (_activityLogContext is { } context)
+        if (context is not null)
         {
             WriteTsvRow(writer, "Root application", context.RootExecutablePath);
             WriteTsvRow(writer, "WESP client", context.ClientVersion);
@@ -1243,12 +1294,15 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             "Status",
             "Resource",
             "Operation",
+            "ProcessRole",
             "ProcessName",
             "ProcessId",
+            "CreatorProcessName",
+            "CreatorProcessId",
             "Target",
             "ConfiguredRule",
             "WespEventId");
-        foreach (var row in _activityRows)
+        foreach (var row in rows)
         {
             WriteTsvRow(
                 writer,
@@ -1256,8 +1310,11 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
                 row.Status,
                 row.ResourceKind.ToString(),
                 row.Operation,
+                row.ProcessRole.ToString(),
                 row.ProcessName,
                 row.ProcessId?.ToString(CultureInfo.InvariantCulture),
+                row.HasCreator ? row.CreatorProcessName ?? "Unknown process" : null,
+                row.HasCreator ? row.CreatorProcessId?.ToString(CultureInfo.InvariantCulture) : null,
                 row.TargetPath,
                 row.ConfiguredRule,
                 row.EventId == 0
@@ -1269,9 +1326,17 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
     private static void WriteTsvRow(TextWriter writer, params string?[] fields) =>
         writer.WriteLine(string.Join('\t', fields.Select(EscapeTsvField)));
 
-    private static string EscapeTsvField(string? value)
+    // Paths, process names and rules come from the monitored process tree.
+    // Spreadsheets evaluate a field that starts with one of these characters as
+    // a formula, so a leading apostrophe keeps it as text.
+    internal static string EscapeTsvField(string? value)
     {
         var field = value ?? string.Empty;
+        if (field.Length != 0 && field[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
+        {
+            field = "'" + field;
+        }
+
         return field.IndexOfAny(['\t', '\r', '\n', '"']) >= 0
             ? $"\"{field.Replace("\"", "\"\"")}\""
             : field;
@@ -1287,33 +1352,146 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             return false;
         }
 
-        if (string.IsNullOrWhiteSpace(source.Text))
+        return AcceptNormalizedInput(source, NormalizeFolderInput(source.Text, out path));
+    }
+
+    internal static string? NormalizeFolderInput(string? text, out string path)
+    {
+        path = string.Empty;
+        var cleaned = PathInput.Clean(text);
+        if (cleaned.Length == 0)
         {
-            ShowNotice("Enter or choose a folder first.");
-            source.Focus();
-            return false;
+            return "Enter or choose a folder first.";
         }
 
         try
         {
-            path = Path.TrimEndingDirectorySeparator(
-                Path.GetFullPath(source.Text.Trim()));
+            path = PathInput.NormalizeFullPath(cleaned);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            ShowNotice($"The folder path is invalid: {exception.Message}");
-            source.Focus();
-            return false;
+            return $"The folder path is invalid: {exception.Message}";
         }
 
-        if (!Directory.Exists(path))
+        return Directory.Exists(path) ? null : "The folder does not exist.";
+    }
+
+    internal static string? NormalizeExecutableInput(string? text, out string path)
+    {
+        path = string.Empty;
+        var cleaned = PathInput.Clean(text);
+        if (cleaned.Length == 0)
         {
-            ShowNotice("The folder does not exist.");
-            source.Focus();
-            return false;
+            return "Enter or choose an executable first.";
         }
 
-        return true;
+        try
+        {
+            path = PathInput.NormalizeFullPath(cleaned);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"The executable path is invalid: {exception.Message}";
+        }
+
+        var extension = Path.GetExtension(path);
+        if (string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Batch scripts (.bat and .cmd) cannot be launched directly. Choose cmd.exe as the root " +
+                   "executable and pass /c followed by the quoted script path as arguments.";
+        }
+
+        return File.Exists(path) ? null : "The executable does not exist.";
+    }
+
+    internal static string? NormalizeWorkingDirectoryInput(string? text, out string? path)
+    {
+        path = null;
+        var cleaned = PathInput.Clean(text);
+        if (cleaned.Length == 0)
+        {
+            return null;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = PathInput.NormalizeFullPath(cleaned);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"The working directory is invalid: {exception.Message}";
+        }
+
+        if (!Directory.Exists(fullPath))
+        {
+            return "The working directory does not exist.";
+        }
+
+        path = fullPath;
+        return null;
+    }
+
+    internal static string? NormalizeChildExecutableInput(string? text, out string imageName)
+    {
+        imageName = string.Empty;
+        const string enterName =
+            "Enter an executable name, such as powershell.exe, or browse to an application.";
+        if (string.IsNullOrWhiteSpace(text) || text.Any(char.IsControl))
+        {
+            return enterName;
+        }
+
+        try
+        {
+            var candidate = PathInput.Clean(text);
+            if (candidate.Length == 0)
+            {
+                return enterName;
+            }
+
+            if (candidate.Contains('"'))
+            {
+                throw new ArgumentException(
+                    "The executable name contains an invalid character.");
+            }
+
+            imageName = Path.GetFileName(candidate);
+            if (!string.Equals(candidate, imageName, StringComparison.Ordinal) &&
+                !Path.IsPathFullyQualified(candidate))
+            {
+                return "Enter only an executable name or a fully qualified path to an application.";
+            }
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return $"The executable name is invalid: {exception.Message}";
+        }
+
+        if (string.IsNullOrWhiteSpace(imageName) ||
+            imageName is "." or ".." ||
+            imageName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            imageName.EndsWith('.') ||
+            imageName.EndsWith(' '))
+        {
+            return "Enter a valid executable file name, such as powershell.exe. You may also paste a full path.";
+        }
+
+        return null;
+    }
+
+    private bool AcceptNormalizedInput(TextBox source, string? error)
+    {
+        if (error is null)
+        {
+            return true;
+        }
+
+        ShowNotice(error);
+        source.Focus();
+        return false;
     }
 
     private bool TryNormalizeRegistryKey(TextBox source, out string path)
@@ -1423,99 +1601,13 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
 
     private bool TryNormalizeExistingExecutable(
         TextBox source,
-        out string path)
-    {
-        path = string.Empty;
-        if (string.IsNullOrWhiteSpace(source.Text))
-        {
-            ShowNotice("Enter or choose an executable first.");
-            source.Focus();
-            return false;
-        }
-
-        try
-        {
-            path = Path.GetFullPath(source.Text.Trim());
-        }
-        catch (Exception exception)
-        {
-            ShowNotice($"The executable path is invalid: {exception.Message}");
-            source.Focus();
-            return false;
-        }
-
-        if (!File.Exists(path))
-        {
-            ShowNotice("The executable does not exist.");
-            source.Focus();
-            return false;
-        }
-
-        return true;
-    }
+        out string path) =>
+        AcceptNormalizedInput(source, NormalizeExecutableInput(source.Text, out path));
 
     private bool TryNormalizeChildExecutableName(
         TextBox source,
-        out string imageName)
-    {
-        imageName = string.Empty;
-        if (string.IsNullOrWhiteSpace(source.Text) || source.Text.Any(char.IsControl))
-        {
-            ShowNotice(
-                "Enter an executable name, such as powershell.exe, or browse to an application.");
-            source.Focus();
-            return false;
-        }
-
-        try
-        {
-            var entered = source.Text;
-            var trimmed = entered.Trim();
-            var candidate = trimmed.Length >= 2 &&
-                            trimmed[0] == '"' &&
-                            trimmed[^1] == '"'
-                ? trimmed[1..^1]
-                : entered.TrimStart();
-            if (candidate.Length == 0 ||
-                candidate.Any(char.IsControl) ||
-                candidate.Contains('"'))
-            {
-                throw new ArgumentException(
-                    "The executable name contains an invalid character.");
-            }
-
-            imageName = Path.GetFileName(candidate);
-            if (!string.Equals(candidate, imageName, StringComparison.Ordinal) &&
-                !Path.IsPathFullyQualified(candidate))
-            {
-                ShowNotice(
-                    "Enter only an executable name or a fully qualified path to an application.");
-                source.Focus();
-                return false;
-            }
-        }
-        catch (Exception exception) when (
-            exception is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            ShowNotice($"The executable name is invalid: {exception.Message}");
-            source.Focus();
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(imageName) ||
-            imageName is "." or ".." ||
-            imageName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
-            imageName.EndsWith('.') ||
-            imageName.EndsWith(' '))
-        {
-            ShowNotice(
-                "Enter a valid executable file name, such as powershell.exe. You may also paste a full path.");
-            source.Focus();
-            return false;
-        }
-
-        return true;
-    }
+        out string imageName) =>
+        AcceptNormalizedInput(source, NormalizeChildExecutableInput(source.Text, out imageName));
 
     private static WespResourceRuleDraft? FindRule(
         IEnumerable<WespResourceRuleDraft> rules,
@@ -1585,6 +1677,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         ArgumentsTextBox.IsEnabled = canEditLaunchOptions;
         WorkingDirectoryTextBox.IsEnabled = canEditLaunchOptions;
         BrowseWorkingDirectoryButton.IsEnabled = canEditLaunchOptions;
+        LaunchElevatedCheckBox.IsEnabled = canEditLaunchOptions;
         RefreshSupportButton.IsEnabled = !_isBusy;
         ApplyExistingProcessesButton.IsEnabled =
             canUseWorkspace &&
@@ -1647,7 +1740,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             : Visibility.Collapsed;
         CloseSessionButton.IsEnabled = canUseWorkspace && active;
         ResetDraftButton.IsEnabled = canUseWorkspace && !active;
-        SaveActivityLogButton.IsEnabled = canUseWorkspace && _activityRows.Count != 0;
+        SaveActivityLogButton.IsEnabled = canUseWorkspace && _activityRows.Length != 0;
     }
 
     private bool IsReadyForControlUpdates() =>
@@ -1675,7 +1768,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             ? "None (attach-only)"
             : string.IsNullOrWhiteSpace(RootExecutableTextBox.Text)
                 ? "Not selected"
-                : RootExecutableTextBox.Text.Trim();
+                : PathInput.Clean(RootExecutableTextBox.Text);
         FileRulesSummaryText.Text = RuleCountSummary(_fileRules) +
                                     (BlockUncPathsCheckBox.IsChecked == true
                                         ? " • UNC blocked"
@@ -1741,7 +1834,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
 
         if (_isBusy)
         {
-            return ["WESP Blocking: wait for the current operation before closing the session."];
+            return ["Wait for the current operation before closing the session."];
         }
 
         var session = _session;
@@ -1754,7 +1847,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         }
         catch (Exception exception)
         {
-            warnings.Add($"WESP Blocking: {exception.Message}");
+            warnings.Add(exception.Message);
         }
         finally
         {
@@ -1770,7 +1863,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             {
                 if (warnings.Count == 0)
                 {
-                    warnings.Add("WESP Blocking: session cleanup was not confirmed. Retry closing the session.");
+                    warnings.Add("Session cleanup was not confirmed. Retry closing the session.");
                 }
 
                 _sessionRefreshTimer.Start();
@@ -1837,7 +1930,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         }
     }
 
-    private sealed record SessionActivityRow(
+    internal sealed record SessionActivityRow(
         DateTimeOffset ObservedAt,
         string Status,
         WespActivityResourceKind ResourceKind,
@@ -1846,20 +1939,41 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         int? ProcessId,
         string TargetPath,
         string ConfiguredRule,
-        ulong EventId)
+        ulong EventId,
+        WespActivityProcessRole ProcessRole = WespActivityProcessRole.Actor,
+        string? CreatorProcessName = null,
+        int? CreatorProcessId = null)
     {
         public string TimeAndOperation => $"{ObservedAt:HH:mm:ss} · {Operation}";
 
-        public string Process => ProcessId is int processId
-            ? $"Process: {ProcessName} · PID {processId.ToString(CultureInfo.InvariantCulture)}"
-            : $"Process: {ProcessName}";
+        public bool HasCreator => ProcessRole == WespActivityProcessRole.NewProcess &&
+                                  (CreatorProcessName is not null || CreatorProcessId is not null);
 
-        public string Target => $"Target: {TargetPath}";
+        // Without a reported creator, a process-launch row can only identify the
+        // child being created, not the process that attempted the launch.
+        public string ProcessLabel => ProcessRole != WespActivityProcessRole.NewProcess || HasCreator
+            ? "Process"
+            : ChildLabel;
+
+        private string ChildLabel => Status == "BLOCKED" ? "Blocked child" : "Child process";
+
+        public string Process => HasCreator
+            ? FormatProcess(ProcessLabel, CreatorProcessName ?? "Unknown process", CreatorProcessId)
+            : FormatProcess(ProcessLabel, ProcessName, ProcessId);
+
+        public string Target => HasCreator
+            ? FormatProcess(ChildLabel, TargetPath, ProcessId)
+            : $"Target: {TargetPath}";
+
+        private static string FormatProcess(string label, string name, int? processId) =>
+            processId is int id
+                ? $"{label}: {name} · PID {id.ToString(CultureInfo.InvariantCulture)}"
+                : $"{label}: {name}";
 
         public string Rule => ConfiguredRule;
     }
 
-    private sealed record ActivityLogContext(
+    internal sealed record ActivityLogContext(
         string RootExecutablePath,
         string ClientVersion,
         int BlockedFileRuleCount,

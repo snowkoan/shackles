@@ -71,7 +71,7 @@ internal static class WespPolicyNormalizer
                     "Canonical registry paths must begin with \\REGISTRY\\MACHINE or \\REGISTRY\\USER.");
             }
 
-            return [NormalizeUserClassesPath(trimmed)];
+            return ExpandUserHivePath(trimmed);
         }
 
         var separator = trimmed.IndexOf('\\');
@@ -106,32 +106,34 @@ internal static class WespPolicyNormalizer
     private static string CombineRegistryPath(string root, string subKey) =>
         subKey.Length == 0 ? root : $"{root}\\{subKey}";
 
-    private static IReadOnlyList<string> NormalizeCurrentUserPath(string subKey)
-    {
-        var userRoot = $"\\REGISTRY\\USER\\{GetCurrentUserSid()}";
-        if (subKey.Length == 0)
-        {
-            // HKCU is a logical view. Its Software\Classes subtree is mounted
-            // beside the SID hive rather than beneath it in the native layout.
-            return [userRoot, $"{userRoot}_Classes"];
-        }
-
-        return [NormalizeUserClassesPath(CombineRegistryPath(userRoot, subKey))];
-    }
+    private static IReadOnlyList<string> NormalizeCurrentUserPath(string subKey) =>
+        ExpandUserHivePath(CombineRegistryPath($"\\REGISTRY\\USER\\{GetCurrentUserSid()}", subKey));
 
     private static IReadOnlyList<string> NormalizeUsersPath(string subKey)
     {
         const string usersRoot = "\\REGISTRY\\USER";
-        if (subKey.Length == 0)
-        {
-            return [usersRoot];
-        }
+        return subKey.Length == 0
+            ? [usersRoot]
+            : ExpandUserHivePath(CombineRegistryPath(usersRoot, subKey));
+    }
 
-        var path = CombineRegistryPath(usersRoot, subKey);
-        if (!subKey.Contains('\\') && IsUserSidHiveName(subKey))
+    // HKCU and HKU\<SID> are logical views. Their Software\Classes subtree is
+    // mounted beside the SID hive as <SID>_Classes rather than beneath it, so a
+    // rule on the hive root or on Software must cover that hive too.
+    private static IReadOnlyList<string> ExpandUserHivePath(string path)
+    {
+        const string userPrefix = "\\REGISTRY\\USER\\";
+        if (path.StartsWith(userPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            // HKU\<SID> has the same logical classes split as HKCU.
-            return [path, $"{path}_Classes"];
+            var userPath = path[userPrefix.Length..];
+            var separator = userPath.IndexOf('\\');
+            var hiveName = separator < 0 ? userPath : userPath[..separator];
+            var subKey = separator < 0 ? string.Empty : userPath[(separator + 1)..];
+            if (IsUserSidHiveName(hiveName) &&
+                (subKey.Length == 0 || string.Equals(subKey, "Software", StringComparison.OrdinalIgnoreCase)))
+            {
+                return [path, $"{userPrefix}{hiveName}_Classes"];
+            }
         }
 
         return [NormalizeUserClassesPath(path)];
@@ -201,7 +203,7 @@ internal static class WespPolicyNormalizer
         }
     }
 
-    private static string GetCurrentUserSid()
+    internal static string GetCurrentUserSid()
     {
         using var identity = WindowsIdentity.GetCurrent();
         return identity.User?.Value ??
@@ -210,9 +212,54 @@ internal static class WespPolicyNormalizer
                    "The current Windows user SID could not be resolved for the registry rule.");
     }
 
+    internal static bool ReferencesCurrentUserHive(WespPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        return (policy.BlockedRegistryKeys ?? [])
+            .Concat(policy.ReadOnlyRegistryKeys ?? [])
+            .Any(IsCurrentUserView);
+    }
+
+    private static bool IsCurrentUserView(string? keyPath)
+    {
+        if (string.IsNullOrWhiteSpace(keyPath))
+        {
+            return false;
+        }
+
+        var trimmed = keyPath.Trim();
+        if (trimmed.StartsWith("Computer\\", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[9..];
+        }
+
+        var separator = trimmed.IndexOf('\\');
+        var root = separator < 0 ? trimmed : trimmed[..separator];
+        return root.ToUpperInvariant() is "HKCU" or "HKEY_CURRENT_USER" or "HKCR" or "HKEY_CLASSES_ROOT";
+    }
+
     internal static string NormalizeRootExecutable(string path)
     {
         var normalized = NormalizePath(path, "root executable");
+        var fileName = Path.GetFileName(normalized);
+        var extension = Path.GetExtension(fileName);
+        if (string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new WespException(
+                WespOperation.ValidatePolicy,
+                $"Batch scripts cannot be the root executable: {normalized}. Windows runs them through cmd.exe, " +
+                "which reinterprets their arguments. Choose cmd.exe as the root executable and pass /c followed by " +
+                "the quoted script path as arguments.");
+        }
+
+        if (fileName.Contains(':'))
+        {
+            throw new WespException(
+                WespOperation.ValidatePolicy,
+                $"The root executable cannot be an alternate data stream: {normalized}");
+        }
+
         if (!File.Exists(normalized))
         {
             throw new WespException(
@@ -368,13 +415,8 @@ internal static class WespPolicyNormalizer
         {
             var expanded = Environment.ExpandEnvironmentVariables(path.Trim());
             var fullPath = Path.GetFullPath(expanded);
-            if (fullPath.StartsWith("\\\\?\\UNC\\", StringComparison.OrdinalIgnoreCase))
-            {
-                return "\\\\" + fullPath[8..];
-            }
-
-            return fullPath.StartsWith("\\\\?\\", StringComparison.OrdinalIgnoreCase)
-                ? fullPath[4..]
+            return IsDevicePath(fullPath)
+                ? NormalizeDevicePath(fullPath, description, path)
                 : fullPath;
         }
         catch (Exception exception) when (
@@ -386,6 +428,65 @@ internal static class WespPolicyNormalizer
                 innerException: exception);
         }
     }
+
+    private static bool IsDevicePath(string path) =>
+        path.StartsWith("\\\\?\\", StringComparison.Ordinal) ||
+        path.StartsWith("\\??\\", StringComparison.Ordinal) ||
+        path.StartsWith("\\\\.\\", StringComparison.Ordinal);
+
+    // WESP compares rule paths with drive-letter or UNC paths. Path.GetFullPath
+    // leaves \\?\ paths unnormalized, so the remainder is normalized again.
+    private static string NormalizeDevicePath(string fullPath, string description, string originalPath)
+    {
+        const string useDosPath = "Use a drive-letter path such as C:\\Data or a UNC path such as \\\\server\\share.";
+        if (fullPath.StartsWith("\\\\.\\", StringComparison.Ordinal))
+        {
+            throw UnsupportedPath(
+                description,
+                originalPath,
+                $"Device namespace paths that begin with \\\\.\\ are not supported. {useDosPath}");
+        }
+
+        var remainder = fullPath[4..];
+        if (remainder.StartsWith("UNC\\", StringComparison.OrdinalIgnoreCase))
+        {
+            return Path.GetFullPath("\\\\" + remainder[4..]);
+        }
+
+        if (remainder.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
+        {
+            throw UnsupportedPath(
+                description,
+                originalPath,
+                "Volume GUID paths are not supported. Use the drive letter or folder where the volume is mounted.");
+        }
+
+        if (remainder.StartsWith("GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+        {
+            throw UnsupportedPath(
+                description,
+                originalPath,
+                $"GLOBALROOT device paths are not supported. {useDosPath}");
+        }
+
+        if (remainder.Length >= 2 &&
+            char.IsAsciiLetter(remainder[0]) &&
+            remainder[1] == ':' &&
+            (remainder.Length == 2 || remainder[2] == '\\'))
+        {
+            return Path.GetFullPath(remainder.Length == 2 ? remainder + "\\" : remainder);
+        }
+
+        throw UnsupportedPath(
+            description,
+            originalPath,
+            $"Only drive-letter and UNC paths are supported. {useDosPath}");
+    }
+
+    private static WespException UnsupportedPath(string description, string originalPath, string reason) =>
+        new(
+            WespOperation.ValidatePolicy,
+            $"The {description} path is not supported: {originalPath}. {reason}");
 
     private static string TrimTrailingDirectorySeparators(string path)
     {

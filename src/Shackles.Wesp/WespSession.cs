@@ -47,6 +47,12 @@ public sealed class WespSession : IDisposable
 
     public string ClientVersion { get; }
 
+    /// <summary>
+    /// Warnings that apply to the whole session, such as an unvalidated client
+    /// DLL version or HKCU rules that target a different user than the desktop.
+    /// </summary>
+    public IReadOnlyList<string> Warnings => _sessionWarnings;
+
     public bool IsClosed
     {
         get
@@ -114,6 +120,19 @@ public sealed class WespSession : IDisposable
         var normalizedRoot = hasConfiguredRoot
             ? WespPolicyNormalizer.NormalizeRootExecutable(rootExecutablePath!)
             : null;
+        var sessionWarnings = new List<string>();
+        if (WespPolicyNormalizer.ReferencesCurrentUserHive(policy))
+        {
+            using var shell = WespDesktopShell.Open(default);
+            if (WespLaunchTokenSelector.DescribeCurrentUserHiveMismatch(
+                    WespPolicyNormalizer.GetCurrentUserSid(),
+                    shell.Observation) is { } hiveWarning)
+            {
+                sessionWarnings.Add(hiveWarning);
+            }
+        }
+
+        var libraryPath = LoadClientLibrary(support.ClientLibraryPath);
         var clientId = ClientId;
         nint client = 0;
         WespEventQueue? eventQueue = null;
@@ -154,7 +173,12 @@ public sealed class WespSession : IDisposable
             WespStartupStateCleanup.ConfirmAllRulesRemoved(
                 NativeMethods.EspRemoveAllRulesForClient(client));
 
-            var clientInfo = InspectConnectedClient(support.ClientLibraryPath);
+            var clientInfo = InspectConnectedClient(libraryPath);
+            if (clientInfo.Warning is not null)
+            {
+                sessionWarnings.Insert(0, clientInfo.Warning);
+            }
+
             // Compatibility is established against the connected WESP
             // implementation by querying required event and built-in property
             // capabilities rather than rejecting a client by its file version.
@@ -184,7 +208,7 @@ public sealed class WespSession : IDisposable
                 frozenPolicy,
                 normalizedRoot,
                 clientInfo.DisplayVersion,
-                clientInfo.Warning is null ? [] : [clientInfo.Warning]);
+                sessionWarnings.ToArray());
         }
         catch
         {
@@ -225,7 +249,7 @@ public sealed class WespSession : IDisposable
                 DateTimeOffset.Now,
                 WespActivityKind.ProcessStarted,
                 WespActivityResourceKind.Process,
-                "Root application started",
+                $"Root application started ({WespLaunchTokenSelector.DescribeTokenModeBriefly(result.TokenMode)})",
                 string.Empty,
                 rootExecutablePath,
                 Path.GetFileName(rootExecutablePath),
@@ -378,10 +402,18 @@ public sealed class WespSession : IDisposable
             WespException? error = null;
             if (_client != 0)
             {
+                var removeRulesResult = NativeMethods.EspRemoveRulesForClient(
+                    _client,
+                    EspRuleLifetime.ClientSession);
                 CaptureFailure(
-                    NativeMethods.EspRemoveRulesForClient(_client, EspRuleLifetime.ClientSession),
+                    removeRulesResult,
                     "WESP could not explicitly remove all client-session rules.",
                     ref error);
+                if (removeRulesResult >= 0)
+                {
+                    WespTrackedProcessCleanup.Release(_processes);
+                }
+
                 var queueError = _eventQueue.Close();
                 if (queueError is not null && error is null)
                 {
@@ -404,6 +436,10 @@ public sealed class WespSession : IDisposable
                     disconnectResult,
                     "WESP could not disconnect the Shackles client.",
                     ref error);
+                if (disconnectResult >= 0)
+                {
+                    WespTrackedProcessCleanup.Release(_processes);
+                }
             }
 
             if (_client == 0)
@@ -418,6 +454,10 @@ public sealed class WespSession : IDisposable
                 }
 
                 _closed = unregisterResult >= 0 || unregisterResult == HResultNotFound;
+                if (_closed)
+                {
+                    WespTrackedProcessCleanup.Release(_processes);
+                }
             }
 
             return error;
@@ -453,6 +493,30 @@ public sealed class WespSession : IDisposable
         {
             throw WespException.FromHResult(operation, hresult, detail);
         }
+    }
+
+    private static string LoadClientLibrary(string? probedPath)
+    {
+        if (string.IsNullOrWhiteSpace(probedPath))
+        {
+            throw new WespException(
+                WespOperation.CheckSupport,
+                "The WESP client DLL path could not be determined.");
+        }
+
+        try
+        {
+            _ = WespClientLibrary.Shared.Load(probedPath);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or BadImageFormatException)
+        {
+            throw new WespException(
+                WespOperation.CheckSupport,
+                $"Windows could not load the WESP client DLL at '{probedPath}'. {exception.Message}",
+                innerException: exception);
+        }
+
+        return WespClientLibrary.Shared.LoadedPath ?? probedPath;
     }
 
     private static ConnectedClientInfo InspectConnectedClient(string? libraryPath)
