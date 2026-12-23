@@ -381,7 +381,7 @@ MXC should report `"tier": "base-container"`, and Shackles should show support b
 Shackles uses the documented Win32 Job Object APIs. The current workspace groups its configuration surface by intent rather than exposing an unsafe raw-structure editor:
 
 - hard limits for process count, user time, working set, committed memory, priority, scheduling, affinity, lifetime, and child-process behavior;
-- CPU rate modes: rate, hard cap, relative weight, and minimum/maximum rate;
+- CPU rate modes: rate, hard cap, relative weight, and minimum/maximum rate, entered as percentages with up to two decimal places because Windows stores them in hundredths of a percent;
 - outbound network bandwidth and DSCP policy where the operating system supports it;
 - USER and clipboard restrictions;
 - notification-only thresholds, kept visually separate from enforced limits;
@@ -395,7 +395,13 @@ Shackles queries the complete typed state before editing and refreshes it after 
 - completion-port association is internal owner plumbing, not an arbitrary handle editor;
 - disk I/O rate control uses separate APIs that Microsoft documents as unsupported on current Windows versions.
 
-Shackles lists jobs that it created or that you explicitly open by name. The documented Windows API does not enumerate every Job Object on the system, so the UI does not pretend that it does.
+Validation, unsupported-feature, and conflicting-edit rejections happen before Shackles writes anything, so they leave the job unchanged. A native failure partway through an apply can leave earlier information classes in effect; Shackles then refreshes the job and says so. If a refresh finds restriction changes made outside an unsaved draft, Shackles keeps the draft and warns you: **Revert** loads the current settings, and **Apply** replaces them with the draft.
+
+Shackles lists jobs that it created or that you explicitly open by name. The documented Windows API does not enumerate every Job Object on the system, so the UI does not pretend that it does. Job names are used exactly as typed: kernel object names are case-sensitive and keep surrounding spaces. `Local\Name` and `Name` refer to the same job, so opening or creating either one again selects the tab that is already open.
+
+**Launch** passes the argument text to the executable exactly as typed through `CreateProcess`; Shackles never invokes `cmd.exe` or PowerShell. Batch scripts (`.bat`, `.cmd`) are rejected because `CreateProcess` runs them through `cmd.exe`, whose quoting rules differ from normal argument parsing, so argument text could be reinterpreted as commands.
+
+The running-process picker reads each process's image path and creation time from the same process handle. If a PID now belongs to a process that started after the list was read, the picker shows it as not assignable and asks you to refresh, instead of pairing the new process with the earlier process's details. It hides other Shackles instances only when their full executable path matches this one; when Shackles runs under the `dotnet` host, only the current process is hidden.
 
 The current app is intentionally session-scoped: it owns job handles while it is running and does not install a service. A named Job Object is a kernel object, not a durable policy file; it disappears after its last handle closes and its member processes exit, and it never survives a reboot. A future keeper/broker process would be the right extension for persistent ownership or on-demand elevated assignment.
 
@@ -408,12 +414,12 @@ This table covers every information class currently listed by Microsoft for `Set
 | `2` — `JobObjectBasicLimitInformation` | **Covered by class 9.** Every class-2 limit is exposed through the extended-limit editor. |
 | `4` — `JobObjectBasicUIRestrictions` | **Query and edit.** Includes all flags in the current Windows SDK, including IME and injection restrictions. |
 | `5` — `JobObjectSecurityLimitInformation` | **Unsupported.** Windows 10 and later do not support this job-wide class; security limits must be applied to processes individually. Shackles does not emulate them. |
-| `6` — `JobObjectEndOfJobTimeInformation` | **Query and edit.** Posting a notification is allowed only while this `JobObject` instance owns a live completion port. |
+| `6` — `JobObjectEndOfJobTimeInformation` | **Query and edit.** Posting a notification is allowed only while this `JobObject` instance owns a live completion port. Shackles orders the class-6 and class-9 writes so that no intermediate state terminates members under a time limit that neither the old nor the requested settings would enforce. |
 | `7` — `JobObjectAssociateCompletionPortInformation` | **Owned internally.** This is notification-lifecycle plumbing, not a user-editable restriction or raw handle field. |
 | `9` — `JobObjectExtendedLimitInformation` | **Query and edit.** Process/job time, working set, process count, affinity, priority, scheduling, process/job memory, breakaway, unhandled-exception, kill-on-close, and subset-affinity controls. |
 | `11` — `JobObjectGroupInformation` | **Covered by class 14.** The older group-ID-only representation is a subset of the group-and-affinity representation. |
 | `12` — `JobObjectNotificationLimitInformation` | **Covered by class 33.** The v1 notification structure is a subset of v2. |
-| `14` — `JobObjectGroupInformationEx` | **Query and edit.** Processor group and affinity-mask pairs are preserved together. |
+| `14` — `JobObjectGroupInformationEx` | **Query and edit.** Processor group and affinity-mask pairs are preserved together. Windows stores class-14 group affinities and the class-9 affinity mask as one setting, so an apply that changes the affinity mask leaves the groups Windows derives from it, and an apply that changes both is rejected before any write. Group numbers that do not exist on this system are rejected in the editor. |
 | `15` — `JobObjectCpuRateControlInformation` | **Query and edit.** Disabled, rate, hard-cap, weight, and minimum/maximum modes, plus the notification flag. |
 | `32` — `JobObjectNetRateControlInformation` | **Query and edit.** Outbound maximum bandwidth and DSCP tagging. |
 | `33` — `JobObjectNotificationLimitInformation2` | **Query and edit.** Soft time, memory, and I/O-byte thresholds plus CPU, I/O, and network rate tolerances. |
@@ -425,7 +431,7 @@ Class 33 has one subtle time behavior: `PerJobUserTimeLimit` is relative to the 
 
 ## Completion-port lifecycle
 
-A genuinely new job gets a private I/O completion port automatically. Shackles owns and consumes that port, queries class 34 to acknowledge/rearm soft-limit messages, and detaches the port when the owning handle or app closes. A job opened by name remains in sampled-query mode because Windows does not provide a safe way to discover and adopt another application's port; the GUI does not replace it. Library callers may explicitly call `EnableNotificationDelivery`, but an opened job gains live delivery only if Windows accepts the new association.
+A genuinely new job gets a private I/O completion port automatically. Shackles owns and consumes that port, queries class 34 to acknowledge/rearm soft-limit messages, and detaches the port when the owning handle or app closes. A job opened by name remains in sampled-query mode because Windows does not provide a safe way to discover and adopt another application's port; the GUI does not replace it. Library callers may explicitly call `EnableNotificationDelivery`, but an opened job gains live delivery only if Windows accepts the new association, and only through a handle with `JOB_OBJECT_QUERY` access, because rearming soft-limit messages requires the class-34 query. The live-port badge is re-read on every refresh, so a port whose delivery loop has stopped is reported as sampled-only and `PostNotification` can no longer be newly selected.
 
 Completion messages are a live convenience view, not an event ledger. Windows guarantees class-33 notification-limit messages, but other job messages are best effort, and associating a port with an already-active job can miss earlier process transitions. Refreshing the snapshot remains the authoritative way to inspect current membership and counters. Snapshot fields are gathered through several native queries and are therefore a close-in-time view rather than one atomic kernel transaction.
 
@@ -435,7 +441,7 @@ Completion messages are a live convenience view, not an event ledger. Windows gu
 ## Important Windows behavior
 
 - Assignment can fail because of process access rights, session boundaries, protected processes, existing incompatible job membership, UI restrictions, or nested-job rules.
-- Adding several existing processes is not transactional: an earlier assignment cannot be undone if a later one fails.
+- Adding several existing processes is not transactional. Shackles validates every PID in the batch before assigning any of them, but an earlier assignment cannot be undone if Windows rejects a later one.
 - A parent job may impose a stricter effective limit than the values configured on the selected job. Shackles labels its view accordingly.
 - UI restrictions are not a security sandbox. They do not restrict filesystem, registry, token, or code-execution access.
 - Network rate control applies to outgoing traffic and can be owned by only one job in a nested hierarchy.
