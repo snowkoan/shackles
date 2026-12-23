@@ -9,7 +9,8 @@ namespace Shackles.App.ViewModels;
 internal sealed class RestrictionEditorViewModel : ObservableObject
 {
     private bool _loading;
-    private readonly bool _canPostEndOfJobNotification;
+    private bool _canPostEndOfJobNotification;
+    private readonly int _activeProcessorGroupCount;
     private bool _isDirty;
     private string _validationMessage = string.Empty;
     private string? _validationPropertyName;
@@ -100,7 +101,15 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
     public event EventHandler? DraftChanged;
     public event EventHandler? ValidationFailed;
 
-    public IReadOnlyList<ProcessPriorityChoice> PriorityChoices { get; } = Enum.GetValues<ProcessPriorityChoice>();
+    public IReadOnlyList<EditorChoice<ProcessPriorityChoice>> PriorityChoices { get; } =
+    [
+        new(ProcessPriorityChoice.Idle, "Idle", "Runs only when the processor would otherwise be idle."),
+        new(ProcessPriorityChoice.BelowNormal, "Below normal", "Lower than the default priority."),
+        new(ProcessPriorityChoice.Normal, "Normal", "The default priority for most processes."),
+        new(ProcessPriorityChoice.AboveNormal, "Above normal", "Higher than the default priority."),
+        new(ProcessPriorityChoice.High, "High", "Time-critical work that can delay normal-priority processes."),
+        new(ProcessPriorityChoice.Realtime, "Realtime", "The highest priority; it can preempt system processes and make Windows unresponsive.")
+    ];
     public IReadOnlyList<EditorChoice<CpuControlMode>> CpuModeChoices { get; } =
     [
         new(CpuControlMode.Disabled, "Disabled", "No CPU rate control is configured."),
@@ -112,13 +121,24 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
     public IReadOnlyList<RateTolerance> ToleranceChoices { get; } = Enum.GetValues<RateTolerance>();
     public IReadOnlyList<RateToleranceInterval> ToleranceIntervalChoices { get; } = Enum.GetValues<RateToleranceInterval>();
     public IReadOnlyList<NetworkBandwidthUnit> NetworkBandwidthUnits { get; } = NetworkBandwidthUnit.All;
-    public RestrictionEditorViewModel(bool canPostEndOfJobNotification)
+    /// <param name="activeProcessorGroupCount">Zero when unknown; Windows then validates group numbers on apply.</param>
+    public RestrictionEditorViewModel(bool canPostEndOfJobNotification, int activeProcessorGroupCount = 0)
     {
         _canPostEndOfJobNotification = canPostEndOfJobNotification;
+        _activeProcessorGroupCount = activeProcessorGroupCount;
         UpdateEndActionChoices();
     }
 
     public IReadOnlyList<EditorChoice<JobEndAction>> EndActionChoices { get; private set; } = [];
+
+    public void SetCanPostEndOfJobNotification(bool value)
+    {
+        if (_canPostEndOfJobNotification != value)
+        {
+            _canPostEndOfJobNotification = value;
+            UpdateEndActionChoices();
+        }
+    }
 
     public bool IsDirty
     {
@@ -162,7 +182,17 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
     public string ProcessMemoryMb { get => _processMemoryMb; set => SetDraft(ref _processMemoryMb, value); }
     public bool JobMemoryEnabled { get => _jobMemoryEnabled; set => SetDraft(ref _jobMemoryEnabled, value); }
     public string JobMemoryMb { get => _jobMemoryMb; set => SetDraft(ref _jobMemoryMb, value); }
-    public bool AffinityEnabled { get => _affinityEnabled; set => SetDraft(ref _affinityEnabled, value); }
+    public bool AffinityEnabled
+    {
+        get => _affinityEnabled;
+        set
+        {
+            if (SetDraft(ref _affinityEnabled, value) && !value)
+            {
+                SubsetAffinityAllowed = false;
+            }
+        }
+    }
     public string AffinityMask { get => _affinityMask; set => SetDraft(ref _affinityMask, value); }
     public bool SubsetAffinityAllowed { get => _subsetAffinityAllowed; set => SetDraft(ref _subsetAffinityAllowed, value); }
     public bool PriorityClassEnabled { get => _priorityClassEnabled; set => SetDraft(ref _priorityClassEnabled, value); }
@@ -256,12 +286,13 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
     [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "WPF consumes this instance property through the editor data binding.")]
     public string NetworkBandwidthHint =>
         $"Fractional upload rates are allowed, e.g. {0.5m.ToString(CultureInfo.CurrentCulture)} MB/s = {500m.ToString(CultureInfo.CurrentCulture)} kB/s. " +
-        "1 kB = 1,000 bytes; 1 MB = 1,000,000 bytes. Rates are rounded to whole B/s (minimum 1 B/s).";
+        $"1 kB = {1_000.ToString("N0", CultureInfo.CurrentCulture)} bytes; 1 MB = {1_000_000.ToString("N0", CultureInfo.CurrentCulture)} bytes. " +
+        "Rates are rounded to whole B/s (minimum 1 B/s).";
 
     private string NetworkBandwidthValidationMessage =>
         $"Maximum upload speed must be a number from {FormatDecimal(1m / NetworkBandwidthUnit.BytesPerUnit)} " +
         $"to {FormatDecimal(ulong.MaxValue / NetworkBandwidthUnit.BytesPerUnit)} {NetworkBandwidthUnit.Symbol} " +
-        "(1 to 18,446,744,073,709,551,615 B/s). Fractional values are allowed.";
+        $"(1 to {ulong.MaxValue.ToString("N0", CultureInfo.CurrentCulture)} B/s). Fractional values are allowed.";
     public bool DscpEnabled { get => _dscpEnabled; set => SetDraft(ref _dscpEnabled, value); }
     public string DscpTag { get => _dscpTag; set => SetDraft(ref _dscpTag, value); }
 
@@ -428,11 +459,6 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
                 throw new ValidationException("Minimum working set cannot exceed maximum working set.", nameof(MinimumWorkingSetMb));
             }
 
-            if (SubsetAffinityAllowed && !AffinityEnabled)
-            {
-                throw new ValidationException("Enable and enter a job affinity mask before allowing subset affinity.", nameof(AffinityMask));
-            }
-
             if (EndAction == JobEndAction.PostNotification && !_canPostEndOfJobNotification &&
                 _loadedEndAction != JobEndAction.PostNotification)
             {
@@ -460,7 +486,7 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
                     ? PreserveOrParse(JobMemoryMb, _loadedJobMemory, () => ParseMebibytes(JobMemoryMb, "Job memory limit"))
                     : null,
                 AffinityEnabled ? ParseAffinity(AffinityMask) : null,
-                SubsetAffinityAllowed,
+                AffinityEnabled && SubsetAffinityAllowed,
                 PriorityClassEnabled ? PriorityClass : null,
                 SchedulingClassEnabled ? ParseUInt(SchedulingClass, "Scheduling class", 0, 9) : null);
 
@@ -512,6 +538,12 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
                 IoToleranceInterval,
                 NetworkTolerance,
                 NetworkToleranceInterval);
+            if (notifications.JobLowMemoryBytes >= notifications.JobMemoryBytes)
+            {
+                throw new ValidationException(
+                    "The low-memory notification threshold must be lower than the job-memory notification threshold.",
+                    nameof(NotifyLowMemoryMb));
+            }
 
             profile = new RestrictionProfile(hard, cpu, network, ui, notifications, ParseGroups(ProcessorGroups), EndAction);
             ValidationMessage = string.Empty;
@@ -548,11 +580,11 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
             CpuControlMode.Disabled => new CpuControlSettings(),
             CpuControlMode.Rate => new CpuControlSettings(
                 CpuMode,
-                ParseDouble(CpuRatePercent, "CPU rate", 0.01, 100),
+                ParseCpuPercent(CpuRatePercent, "CPU rate"),
                 Notify: CpuNotify),
             CpuControlMode.HardCap => new CpuControlSettings(
                 CpuMode,
-                ParseDouble(CpuRatePercent, "CPU hard cap", 0.01, 100),
+                ParseCpuPercent(CpuRatePercent, "CPU hard cap"),
                 Notify: CpuNotify),
             CpuControlMode.Weight => new CpuControlSettings(
                 CpuMode,
@@ -565,8 +597,8 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
 
     private CpuControlSettings BuildCpuMinimumMaximum()
     {
-        var minimum = ParseDouble(CpuMinimumPercent, "Minimum CPU rate", 0.01, 100);
-        var maximum = ParseDouble(CpuMaximumPercent, "Maximum CPU rate", 0.01, 100);
+        var minimum = ParseCpuPercent(CpuMinimumPercent, "Minimum CPU rate");
+        var maximum = ParseCpuPercent(CpuMaximumPercent, "Maximum CPU rate");
         if (minimum > maximum)
         {
             throw new ValidationException("Minimum CPU rate cannot exceed maximum CPU rate.", nameof(CpuMinimumPercent));
@@ -657,13 +689,18 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
         return result;
     }
 
-    private static double ParseDouble(string value, string label, double minimum, double maximum,
+    // Windows stores CPU rates in hundredths of a percent, so finer input cannot be represented.
+    private static decimal ParseCpuPercent(string value, string label,
         [CallerArgumentExpression(nameof(value))] string? propertyName = null)
     {
-        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, out var result) ||
-            double.IsNaN(result) || double.IsInfinity(result) || result < minimum || result > maximum)
+        const decimal minimum = 0.01m;
+        const decimal maximum = 100m;
+        if (!decimal.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, out var result) ||
+            result < minimum || result > maximum || decimal.Round(result, 2) != result)
         {
-            throw new ValidationException($"{label} must be a number from {minimum.ToString(CultureInfo.CurrentCulture)} to {maximum.ToString(CultureInfo.CurrentCulture)} percent.", propertyName);
+            throw new ValidationException(
+                $"{label} must be a number from {minimum.ToString(CultureInfo.CurrentCulture)} to {maximum.ToString(CultureInfo.CurrentCulture)} percent with at most two decimal places.",
+                propertyName);
         }
 
         return result;
@@ -735,7 +772,7 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
         return mask;
     }
 
-    private static ProcessorGroupAffinity[] ParseGroups(string value)
+    private ProcessorGroupAffinity[] ParseGroups(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -749,6 +786,14 @@ internal sealed class RestrictionEditorViewModel : ObservableObject
             if (parts.Length != 2 || !ushort.TryParse(parts[0], NumberStyles.Integer, CultureInfo.CurrentCulture, out var group))
             {
                 throw new ValidationException($"Processor affinity '{token}' must use group:mask format, for example 0:0xFF.", nameof(ProcessorGroups));
+            }
+
+            if (_activeProcessorGroupCount > 0 && group >= _activeProcessorGroupCount)
+            {
+                var range = _activeProcessorGroupCount == 1
+                    ? "this system has only group 0"
+                    : $"this system has groups 0 to {(_activeProcessorGroupCount - 1).ToString(CultureInfo.CurrentCulture)}";
+                throw new ValidationException($"Processor group {group.ToString(CultureInfo.CurrentCulture)} does not exist; {range}.", nameof(ProcessorGroups));
             }
 
             var mask = ParseAffinity(parts[1], nameof(ProcessorGroups));

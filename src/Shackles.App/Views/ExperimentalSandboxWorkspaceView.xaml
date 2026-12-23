@@ -184,7 +184,8 @@
                                                             <ComboBoxItem Content="Read only" />
                                                             <ComboBoxItem Content="Deny" />
                                                         </ComboBox>
-                                                        <Button Grid.Column="1" Margin="7,0,0,0" Style="{StaticResource CompactButtonStyle}"
+                                                        <Button x:Name="AddFileSystemRuleButton" Grid.Column="1" Margin="7,0,0,0"
+                                                                Style="{StaticResource CompactButtonStyle}"
                                                                 Click="AddFileSystemRule_Click" Content="Add rule" />
                                                     </Grid>
                                                     <TextBlock x:Name="DenySupportText" Margin="0,6,0,0"
@@ -306,7 +307,7 @@
                                     <Separator Margin="0,16,0,14" />
                                     <TextBlock Style="{StaticResource StepTitleStyle}" Text="3. Launch a process" />
                                     <TextBlock Margin="0,5,0,10" Style="{StaticResource CaptionStyle}" TextWrapping="Wrap"
-                                               Text="Target and working-directory access becomes visible native policy on this tab; it never changes host ACLs." />
+                                               Text="Target and working-directory access is native policy for that launch only; it is not added to the tab's policy and never changes host ACLs." />
                                     <TextBlock Margin="0,0,0,5" Style="{StaticResource FieldLabelStyle}" Text="Executable" />
                                     <Grid>
                                         <Grid.ColumnDefinitions>
@@ -331,10 +332,10 @@
                                     </Grid>
                                     <CheckBox x:Name="IncludeTargetAccessCheckBox" Margin="0,9,0,0"
                                               Checked="Preview_Changed" Unchecked="Preview_Changed"
-                                              Content="Add the executable directory as read-only policy" />
+                                              Content="Give this launch read-only access to the executable directory" />
                                     <CheckBox x:Name="IncludeWorkingDirectoryWriteAccessCheckBox"
                                               Checked="Preview_Changed" Unchecked="Preview_Changed"
-                                              Content="Add an explicit working directory as read/write policy" />
+                                              Content="Give this launch read/write access to an explicit working directory" />
                                     <TextBlock Margin="0,9,0,3" Text="Environment" />
                                     <ComboBox x:Name="EnvironmentModeComboBox" SelectionChanged="Preview_Changed">
                                         <ComboBoxItem Content="Inherit Shackles environment" />
@@ -402,7 +403,7 @@
                                                    Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
                                         <TextBlock x:Name="LifecycleExplanationText" Margin="0,7,0,0"
                                                    Style="{StaticResource CaptionStyle}" TextWrapping="Wrap"
-                                                   Text="Closing terminates directly launched roots and removes the Windows profile. The API does not expose its internal Job handle." />
+                                                   Text="Closing terminates directly launched roots and, for AppContainer sandboxes, deletes the Windows profile. The API does not expose its internal Job handle." />
                                         <Border x:Name="WorkspaceNotice" Margin="0,13,0,0"
                                                 Style="{StaticResource NoticeBorderStyle}" Visibility="Collapsed">
                                             <TextBlock x:Name="WorkspaceNoticeText" TextWrapping="Wrap" />

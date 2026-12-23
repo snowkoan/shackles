@@ -49,4 +49,23 @@ public sealed class WespSupportPresentationTests
         StringAssert.Contains(missing.ToLowerInvariant(), "missing");
         StringAssert.Contains(incompatible.ToLowerInvariant(), "x64");
     }
+
+    [TestMethod]
+    public void SwitchingClientCopiesAsksForRestart()
+    {
+        var state = WespWorkspaceView.GetSupportStateText(WespAvailability.ClientLibraryRestartRequired);
+        var support = new WespSupportInfo(
+            WespAvailability.ClientLibraryRestartRequired,
+            @"Shackles already loaded the WESP client from 'C:\Windows\System32\espclient.dll'. Restart Shackles to use the newly selected client.",
+            @"C:\Shackles\espclient.dll", [])
+        {
+            CheckedClientLibraryPaths = [@"C:\Shackles\espclient.dll"]
+        };
+
+        var detail = WespWorkspaceView.FormatSupportDetail(support, hasRequiredIntegrity: true);
+
+        StringAssert.Contains(state, "Restart");
+        StringAssert.Contains(detail, @"C:\Windows\System32\espclient.dll");
+        StringAssert.Contains(detail, @"C:\Shackles\espclient.dll");
+    }
 }

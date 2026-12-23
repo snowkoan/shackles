@@ -15,6 +15,7 @@ public sealed class WfpSession : IDisposable
     private readonly Func<ICollection<string>, bool>? _removeAllObjects;
     private nint _engine;
     private bool _closed;
+    private bool _infrastructureRemoved;
 
     private WfpSession(Guid sessionKey, nint engine)
         : this(sessionKey, engine, NativeMethods.FwpmEngineClose, null)
@@ -56,7 +57,7 @@ public sealed class WfpSession : IDisposable
 
     public static WfpSession Open()
     {
-        WfpProcessElevation.EnsureHighIntegrity();
+        WfpProcessElevation.EnsureElevated();
 
         var sessionKey = Guid.NewGuid();
         using var memory = new UnmanagedMemoryScope();
@@ -116,6 +117,14 @@ public sealed class WfpSession : IDisposable
         lock (_gate)
         {
             ThrowIfClosed();
+            if (_infrastructureRemoved)
+            {
+                throw new WfpException(
+                    WfpOperation.AddRule,
+                    "This WFP session's provider and sublayer were already removed, but the engine session " +
+                    "has not closed. Retry closing the session before adding rules.");
+            }
+
             nint appId = 0;
             try
             {
@@ -238,7 +247,8 @@ public sealed class WfpSession : IDisposable
             var ruleCount = _rules.Count;
             var filterCount = _rules.Sum(rule => rule.Filters.Count);
             var warnings = new List<string>();
-            var explicitRemovalSucceeded = _removeAllObjects?.Invoke(warnings) ?? TryRemoveAllObjects(warnings);
+            var explicitRemovalSucceeded = _infrastructureRemoved ||
+                (_removeAllObjects?.Invoke(warnings) ?? TryRemoveAllObjects(warnings));
             var closeResult = _closeEngine(_engine);
             if (closeResult == 0)
             {
@@ -254,6 +264,7 @@ public sealed class WfpSession : IDisposable
                     "WFP did not confirm that the dynamic Shackles session closed").Message);
                 if (explicitRemovalSucceeded)
                 {
+                    _infrastructureRemoved = true;
                     _rules.Clear();
                 }
             }

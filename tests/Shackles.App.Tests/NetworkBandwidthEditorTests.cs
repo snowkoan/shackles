@@ -200,6 +200,28 @@ public sealed class NetworkBandwidthEditorTests
     }
 
     [TestMethod]
+    [DataRow("en-CA")]
+    [DataRow("fr-CA")]
+    [DataRow("de-DE")]
+    public void BandwidthHintGroupsNumbersWithTheCurrentCulture(string cultureName)
+    {
+        using var culture = new CultureScope(cultureName);
+        var editor = CreateEditor();
+
+        StringAssert.Contains(editor.NetworkBandwidthHint, $"1 kB = {1_000.ToString("N0", CultureInfo.CurrentCulture)} bytes");
+        StringAssert.Contains(editor.NetworkBandwidthHint, $"1 MB = {1_000_000.ToString("N0", CultureInfo.CurrentCulture)} bytes");
+        if (cultureName != "en-CA")
+        {
+            Assert.IsFalse(editor.NetworkBandwidthHint.Contains("1,000", StringComparison.Ordinal), editor.NetworkBandwidthHint);
+        }
+
+        editor.NetworkBandwidthEnabled = true;
+        editor.NetworkBandwidthValue = "0";
+        Assert.IsFalse(editor.TryBuild(out _));
+        StringAssert.Contains(editor.ValidationMessage, $"1 to {ulong.MaxValue.ToString("N0", CultureInfo.CurrentCulture)} B/s");
+    }
+
+    [TestMethod]
     public void LegacyMegabitProfileLoadsAsExactBytes()
     {
         var editor = CreateEditor();

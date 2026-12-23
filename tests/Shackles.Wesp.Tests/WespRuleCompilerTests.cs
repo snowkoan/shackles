@@ -9,6 +9,13 @@ public sealed class WespRuleCompilerTests
     private static readonly string[] ProtectedFolderAncestors =
         [@"C:\Parent\Child", @"C:\Parent"];
 
+    private static readonly string[] ProtectedRegistryKeyAncestors =
+    [
+        @"\REGISTRY\MACHINE\Software\Vendor\Product",
+        @"\REGISTRY\MACHINE\Software\Vendor",
+        @"\REGISTRY\MACHINE\Software"
+    ];
+
     private static readonly ulong[] RenameFileInformationClasses =
     [
         10, // FileRenameInformation
@@ -68,6 +75,36 @@ public sealed class WespRuleCompilerTests
         Assert.HasCount(
             0,
             WespRuleCompiler.GetRenamableAncestorDirectories(@"C:\Protected"));
+    }
+
+    [TestMethod]
+    public void RegistryAncestorRenameRulesStopAtTheHiveKey()
+    {
+        CollectionAssert.AreEqual(
+            ProtectedRegistryKeyAncestors,
+            WespRuleCompiler
+                .GetRenamableRegistryAncestors(@"\REGISTRY\MACHINE\Software\Vendor\Product\Settings")
+                .ToArray());
+        Assert.AreEqual(
+            @"\REGISTRY\USER\S-1-5-21-1-2-3-1001_Classes",
+            WespRuleCompiler
+                .GetRenamableRegistryAncestors(@"\REGISTRY\USER\S-1-5-21-1-2-3-1001_Classes\.txt")
+                .Single());
+        Assert.HasCount(0, WespRuleCompiler.GetRenamableRegistryAncestors(@"\REGISTRY\USER\S-1-5-21-1-2-3-1001"));
+        Assert.HasCount(0, WespRuleCompiler.GetRenamableRegistryAncestors(@"\REGISTRY\MACHINE"));
+    }
+
+    [TestMethod]
+    public void RegistryAncestorRenameRulesUseAnInstalledRegistryEvent()
+    {
+        var events = WespRuleCompiler.GetRequiredEvents(new NormalizedWespPolicy(
+            BlockedFilePaths: [],
+            ReadOnlyFilePaths: [],
+            BlockedRegistryKeys: [],
+            ReadOnlyRegistryKeys: [@"\REGISTRY\MACHINE\Software\Vendor"],
+            BlockedChildExecutables: []));
+
+        Assert.IsTrue(events.Contains(EspEventType.RegistryRenameKey));
     }
 
     [TestMethod]
@@ -468,6 +505,23 @@ public sealed class WespRuleCompilerTests
             EspRuleAction.Notify,
             (nint)43);
         Assert.AreEqual((nint)43, notify.NotifyAsyncEventQueue);
+    }
+
+    [TestMethod]
+    public void ChildActivityRequestsTheNewProcessAndItsCreator()
+    {
+        NativeProcessCreateConfig config = default;
+
+        WespRuleCompiler.ConfigureProcessActivityCapture(ref config, (nint)44, 3);
+
+        Assert.AreEqual(1, config.NewProcessIncludeInNotification);
+        Assert.AreEqual(3u, config.NewProcessPropertiesCount);
+        Assert.AreEqual((nint)44, config.NewProcessProperties);
+        Assert.AreEqual(1, config.CreatingThreadIncludeInNotification);
+        Assert.AreEqual(1, config.CreatingThreadOwningProcessIncludeInNotification);
+        Assert.AreEqual(3u, config.CreatingThreadOwningProcessPropertiesCount);
+        Assert.AreEqual((nint)44, config.CreatingThreadOwningProcessProperties);
+        Assert.AreEqual((nint)0, config.CreatingThreadOwningProcessFilter);
     }
 
     private static NormalizedWespPolicy Policy(

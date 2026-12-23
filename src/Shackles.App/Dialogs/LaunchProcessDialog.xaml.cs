@@ -8,6 +8,10 @@ namespace Shackles.App.Dialogs;
 
 public partial class LaunchProcessDialog : Window
 {
+    internal const string BatchScriptRejectedMessage =
+        "Batch scripts (.bat and .cmd) can't be launched. Windows runs them through cmd.exe, whose quoting rules " +
+        "differ from normal argument parsing, so the argument text could be reinterpreted as commands.";
+
     internal LaunchProcessDialog(string jobName)
     {
         InitializeComponent();
@@ -52,11 +56,17 @@ public partial class LaunchProcessDialog : Window
 
     private void LaunchButton_Click(object sender, RoutedEventArgs e)
     {
-        var fileName = ExecutableBox.Text.Trim();
-        var workingDirectory = WorkingDirectoryBox.Text.Trim();
+        var fileName = PathInput.Clean(ExecutableBox.Text);
+        var workingDirectory = PathInput.Clean(WorkingDirectoryBox.Text);
         if (string.IsNullOrWhiteSpace(fileName) || !Path.IsPathFullyQualified(fileName))
         {
             ShowError("Choose an executable using an absolute path.");
+            return;
+        }
+
+        if (IsBatchScript(fileName))
+        {
+            ShowError(BatchScriptRejectedMessage);
             return;
         }
 
@@ -73,20 +83,19 @@ public partial class LaunchProcessDialog : Window
             return;
         }
 
-        try
-        {
-            Request = new LaunchRequest(
-                Path.GetFullPath(fileName),
-                WindowsCommandLine.ParseArguments(ArgumentsBox.Text),
-                string.IsNullOrWhiteSpace(workingDirectory) ? null : Path.GetFullPath(workingDirectory));
-        }
-        catch (ArgumentException ex)
-        {
-            ShowError(ex.Message);
-            return;
-        }
-
+        Request = new LaunchRequest(
+            Path.GetFullPath(fileName),
+            ArgumentsBox.Text,
+            string.IsNullOrWhiteSpace(workingDirectory) ? null : Path.GetFullPath(workingDirectory));
         DialogResult = true;
+    }
+
+    // GetFullPath strips the trailing dots and spaces that Windows ignores, so "run.cmd." is still caught.
+    internal static bool IsBatchScript(string path)
+    {
+        var extension = Path.GetExtension(Path.GetFullPath(path));
+        return extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase);
     }
 
     private void ShowError(string message)

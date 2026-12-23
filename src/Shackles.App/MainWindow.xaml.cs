@@ -27,6 +27,8 @@ public sealed partial class MainWindow : Window, IDisposable
     internal MainWindow(MainViewModel viewModel)
     {
         InitializeComponent();
+        HeaderIcon.Child = (UIElement)Application.LoadComponent(
+            new Uri("/Shackles;component/Assets/Icon/48.xaml", UriKind.Relative));
         ConfigureElevationIndicator();
         _viewModel = viewModel;
         DataContext = _viewModel;
@@ -53,7 +55,7 @@ public sealed partial class MainWindow : Window, IDisposable
         string description;
         try
         {
-            if (!WfpSupport.IsCurrentProcessHighIntegrity())
+            if (!WfpSupport.IsCurrentProcessElevated())
             {
                 return;
             }

@@ -24,10 +24,14 @@ internal static class WespAbiV100
     internal const int ProcessCreateNewProcessProperties = 56;
     internal const int ProcessCreateImageFileObjectFilter = 400;
     internal const int ProcessCreateImageFileObjectType = 520;
+    internal const int ProcessCreateCreatingThreadIncludeInNotification = 840;
     // PROCESS_CREATE.CreatingThreadConfig.OwningProcessConfig.EventObjectConfig.Filter.
     // The creating-thread EventObjectConfig.Filter is at 816 and is not
     // type-compatible with the process-context filter used for membership.
     internal const int ProcessCreateCreatingThreadOwningProcessFilter = 944;
+    internal const int ProcessCreateCreatingThreadOwningProcessIncludeInNotification = 968;
+    internal const int ProcessCreateCreatingThreadOwningProcessPropertiesCount = 984;
+    internal const int ProcessCreateCreatingThreadOwningProcessProperties = 992;
 
     // Shared scratch capacity for the event-specific filesystem configs used by
     // this POC. ESP_FS_SET_FILE_INFORMATION_CONFIG is the largest at 1864 bytes.
@@ -92,6 +96,11 @@ internal static class WespAbiV100
     // ESP_PROCESS_INFO.ObjectInfo.PropertyQuery.
     internal const int ProcessInfoIdentitySize = 24;
     internal const int ProcessInfoPropertyQuery = 8;
+
+    // ESP_PROCESS_CREATE_PARAMETERS: Process is at 0 and
+    // CreatingThread.OwningProcessInfo is an ESP_PROCESS_INFO pointer.
+    internal const int ProcessCreateParametersSize = 152;
+    internal const int ProcessCreateParametersCreatingThreadOwningProcessInfo = 144;
 
     // ESP_IO_OPERATION.RequestorProcess and TargetFileObject.
     internal const int IoOperationIdentitySize = 32;

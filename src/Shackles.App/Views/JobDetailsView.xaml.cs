@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
@@ -9,6 +11,7 @@ namespace Shackles.App.Views;
 
 public partial class JobDetailsView : UserControl
 {
+    private JobViewModel? _job;
     private RestrictionEditorViewModel? _editor;
 
     public JobDetailsView()
@@ -16,17 +19,41 @@ public partial class JobDetailsView : UserControl
         InitializeComponent();
         DataContextChanged += (_, args) =>
         {
+            if (_job is not null)
+            {
+                _job.PropertyChanged -= JobPropertyChanged;
+            }
+
             if (_editor is not null)
             {
                 _editor.ValidationFailed -= EditorValidationFailed;
             }
 
-            _editor = (args.NewValue as JobViewModel)?.Editor;
+            _job = args.NewValue as JobViewModel;
+            _editor = _job?.Editor;
+            if (_job is not null)
+            {
+                _job.PropertyChanged += JobPropertyChanged;
+            }
+
             if (_editor is not null)
             {
                 _editor.ValidationFailed += EditorValidationFailed;
             }
         };
+    }
+
+    // WPF announces a live region only when its automation peer raises LiveRegionChanged.
+    private void JobPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(JobViewModel.LastOperationMessage))
+        {
+            return;
+        }
+
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+            UIElementAutomationPeer.CreatePeerForElement(OperationMessageText)?
+                .RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
     }
 
     public event RoutedEventHandler? AssignProcessesRequested;

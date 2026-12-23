@@ -391,12 +391,12 @@
                                             <TextBlock Margin="0,4,0,10"
                                                        Style="{StaticResource CaptionStyle}"
                                                        TextWrapping="Wrap"
-                                                       Text="For a launch, Shackles adds an explicit allow entry for its SID to the existing key. The entry is removed when the final directly tracked process exits and reapplied for a later launch." />
+                                                       Text="For a launch, Shackles adds an explicit allow entry for its SID to the existing key. The entry covers the key and its subkeys. It is removed when the final directly tracked process exits and reapplied for a later launch." />
                                             <TextBlock Style="{StaticResource FieldLabelStyle}"
                                                        Text="Existing registry key path" />
                                             <TextBox x:Name="RegistryKeyTextBox"
                                                      Margin="0,5,0,8"
-                                                     ToolTip="For example: HKCU\Software\Contoso" />
+                                                     ToolTip="For example: HKCU\Software\Contoso, or a path copied from Registry Editor" />
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
@@ -424,7 +424,7 @@
                                             <TextBlock Margin="0,6,0,9"
                                                        Style="{StaticResource CaptionStyle}"
                                                        TextWrapping="Wrap"
-                                                       Text="Shackles must have permission to change the key's ACL; selecting a registry view does not bypass that requirement." />
+                                                       Text="Shackles must have permission to change the key's ACL; selecting a registry view does not bypass that requirement. A whole hive such as HKCU cannot be granted." />
                                             <ListBox x:Name="RegistryGrantList"
                                                      MinHeight="105"
                                                      BorderThickness="1">
@@ -503,7 +503,7 @@
                                         </StackPanel>
                                     </TabItem>
 
-                                    <TabItem Header="Capabilities">
+                                    <TabItem x:Name="CapabilitiesTab" Header="Capabilities">
                                         <StackPanel Margin="13">
                                             <TextBlock Margin="0,0,0,7"
                                                        Style="{StaticResource CaptionStyle}"
@@ -526,6 +526,18 @@
                                                           Unchecked="Preview_Changed"
                                                           Content="Removable storage" />
                                             </UniformGrid>
+                                            <TextBlock Margin="0,9,0,3"
+                                                       Text="Additional capability names" />
+                                            <TextBox x:Name="CustomCapabilitiesTextBox"
+                                                     MinHeight="50"
+                                                     AcceptsReturn="True"
+                                                     TextWrapping="Wrap"
+                                                     VerticalScrollBarVisibility="Auto"
+                                                     TextChanged="Preview_Changed" />
+                                            <TextBlock Margin="0,3,0,0"
+                                                       Style="{StaticResource CaptionStyle}"
+                                                       TextWrapping="Wrap"
+                                                       Text="Enter one capability name per line, such as documentsLibrary. Windows derives a SID for any name, so a misspelled name is accepted but grants nothing." />
                                         </StackPanel>
                                     </TabItem>
                                 </TabControl>

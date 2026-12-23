@@ -48,4 +48,37 @@ public sealed class WfpSessionCleanupTests
         Assert.IsTrue(session.IsClosed);
         Assert.HasCount(1, result.Warnings);
     }
+
+    [TestMethod]
+    public void RemovedInfrastructureWithUnconfirmedCloseRejectsNewRulesUntilClosed()
+    {
+        var closeAttempts = 0;
+        var removalAttempts = 0;
+        using var session = new WfpSession(Guid.NewGuid(), (nint)123,
+            _ => ++closeAttempts == 1 ? 5u : 0u,
+            _ =>
+            {
+                removalAttempts++;
+                return true;
+            });
+        var rule = new WfpBlockRuleOptions(
+            typeof(WfpSession).Assembly.Location,
+            WfpTrafficDirection.Both,
+            WfpIpVersion.All);
+
+        var first = session.Close();
+        Assert.IsTrue(first.ExplicitRemovalSucceeded);
+        Assert.IsFalse(first.DynamicSessionClosed);
+        Assert.IsFalse(session.IsClosed);
+
+        var error = Assert.ThrowsExactly<WfpException>(() => session.AddBlockRule(rule));
+        Assert.AreEqual(WfpOperation.AddRule, error.Operation);
+        StringAssert.Contains(error.Message, "Retry closing the session");
+
+        var retry = session.Close();
+        Assert.IsTrue(retry.ExplicitRemovalSucceeded);
+        Assert.IsTrue(retry.DynamicSessionClosed);
+        Assert.AreEqual(1, removalAttempts, "Removed infrastructure must not be deleted again on retry.");
+        Assert.ThrowsExactly<ObjectDisposedException>(() => session.AddBlockRule(rule));
+    }
 }

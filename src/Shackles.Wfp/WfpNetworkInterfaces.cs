@@ -32,11 +32,7 @@ public static class WfpNetworkInterfaces
             uint? ipv6Index = null;
             try
             {
-                var properties = adapter.GetIPProperties();
-                var ipv4 = properties.GetIPv4Properties();
-                var ipv6 = properties.GetIPv6Properties();
-                ipv4Index = ipv4 is null ? null : checked((uint)ipv4.Index);
-                ipv6Index = ipv6 is null ? null : checked((uint)ipv6.Index);
+                (ipv4Index, ipv6Index) = GetInterfaceIndexes(adapter.GetIPProperties());
             }
             catch (NetworkInformationException)
             {
@@ -59,5 +55,24 @@ public static class WfpNetworkInterfaces
             .OrderByDescending(item => string.Equals(item.Status, "Up", StringComparison.Ordinal))
             .ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToArray();
+    }
+
+    // Each Get*Properties call throws on an adapter without that protocol, so a
+    // single-stack adapter must still report the index of the family it has.
+    internal static (uint? Ipv4Index, uint? Ipv6Index) GetInterfaceIndexes(
+        IPInterfaceProperties properties) =>
+        (TryGetIndex(() => properties.GetIPv4Properties()?.Index),
+         TryGetIndex(() => properties.GetIPv6Properties()?.Index));
+
+    private static uint? TryGetIndex(Func<int?> getIndex)
+    {
+        try
+        {
+            return getIndex() is { } index ? checked((uint)index) : null;
+        }
+        catch (NetworkInformationException)
+        {
+            return null;
+        }
     }
 }

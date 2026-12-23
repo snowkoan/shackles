@@ -325,6 +325,14 @@ internal static class WespRuleCompiler
                         openWriteMaskFilter: 0,
                         eventQueue);
                 }
+
+                AddRegistryAncestorRenameBlockRules(
+                    filters,
+                    rules,
+                    ref order,
+                    memberFilter,
+                    path,
+                    eventQueue);
             }
 
             foreach (var path in policy.ReadOnlyRegistryKeys)
@@ -344,6 +352,14 @@ internal static class WespRuleCompiler
                         registryWriteMaskFilter,
                         eventQueue);
                 }
+
+                AddRegistryAncestorRenameBlockRules(
+                    filters,
+                    rules,
+                    ref order,
+                    memberFilter,
+                    path,
+                    eventQueue);
             }
 
             var entries = rules
@@ -612,6 +628,29 @@ internal static class WespRuleCompiler
         }
     }
 
+    private static void AddRegistryAncestorRenameBlockRules(
+        List<nint> filters,
+        List<nint> rules,
+        ref ulong order,
+        nint memberFilter,
+        string protectedPath,
+        WespEventQueue eventQueue)
+    {
+        foreach (var ancestorPath in GetRenamableRegistryAncestors(protectedPath))
+        {
+            var ancestorPathFilter = AddFilter(filters, CreateRegistryPathFilter(ancestorPath, pattern: false));
+            AddRule(rules, CreateRegistryRule(
+                order++,
+                EspEventType.RegistryRenameKey,
+                memberFilter,
+                ancestorPathFilter,
+                desiredAccessFilter: 0,
+                protectedPath,
+                eventQueue,
+                "Protected registry key ancestor rename blocked"));
+        }
+    }
+
     private static void AddRegistryBlockRules(
         List<nint> rules,
         ref ulong order,
@@ -658,9 +697,10 @@ internal static class WespRuleCompiler
         {
             if (eventQueue is not null && activity is not null)
             {
-                config.NewProcessIncludeInNotification = 1;
-                config.NewProcessPropertiesCount = (uint)ActivityProcessProperties.Length;
-                config.NewProcessProperties = (nint)activityProperties;
+                ConfigureProcessActivityCapture(
+                    ref config,
+                    (nint)activityProperties,
+                    (uint)ActivityProcessProperties.Length);
             }
 
             NativeContextKeyUpdate update = default;
@@ -683,6 +723,23 @@ internal static class WespRuleCompiler
                 eventQueue,
                 activity);
         }
+    }
+
+    // The child's parent can be chosen with PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    // so the creator is read from the creating thread's owning process, which is
+    // reported only inside the creating thread's info.
+    internal static void ConfigureProcessActivityCapture(
+        ref NativeProcessCreateConfig config,
+        nint processProperties,
+        uint processPropertiesCount)
+    {
+        config.NewProcessIncludeInNotification = 1;
+        config.NewProcessPropertiesCount = processPropertiesCount;
+        config.NewProcessProperties = processProperties;
+        config.CreatingThreadIncludeInNotification = 1;
+        config.CreatingThreadOwningProcessIncludeInNotification = 1;
+        config.CreatingThreadOwningProcessPropertiesCount = processPropertiesCount;
+        config.CreatingThreadOwningProcessProperties = processProperties;
     }
 
     private static unsafe nint CreateIoRule(
@@ -733,7 +790,8 @@ internal static class WespRuleCompiler
         nint registryPathFilter,
         nint desiredAccessFilter,
         string configuredPath,
-        WespEventQueue eventQueue)
+        WespEventQueue eventQueue,
+        string? operation = null)
     {
         NativeRegistryEventConfig config = default;
         var targetSource = GetRegistryActivityTargetSource(eventType);
@@ -773,7 +831,7 @@ internal static class WespRuleCompiler
                 new WespRuleActivityDescriptor(
                     WespActivityKind.Blocked,
                     WespActivityResourceKind.Registry,
-                    DescribeRegistryOperation(eventType),
+                    operation ?? DescribeRegistryOperation(eventType),
                     configuredPath,
                     WespActivityProcessSource.CurrentProcess,
                     targetSource));
@@ -1105,6 +1163,23 @@ internal static class WespRuleCompiler
 
     internal static EspRuleAction GetSuccessfulProcessActivityAction() =>
         EspRuleAction.Notify;
+
+    // \REGISTRY\MACHINE and \REGISTRY\USER hold the mounted hives and cannot be
+    // renamed, so ancestors stop at the hive key, for example \REGISTRY\USER\<SID>.
+    internal static IEnumerable<string> GetRenamableRegistryAncestors(string path)
+    {
+        const string registryPrefix = "\\REGISTRY\\";
+        if (!path.StartsWith(registryPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Registry paths must be canonical \\REGISTRY paths.", nameof(path));
+        }
+
+        var segments = path[registryPrefix.Length..].Split('\\');
+        for (var count = segments.Length - 1; count >= 2; count--)
+        {
+            yield return registryPrefix + string.Join('\\', segments, 0, count);
+        }
+    }
 
     internal static IEnumerable<(string Value, bool Pattern)> ExpandRegistryPatterns(string path)
     {

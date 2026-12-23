@@ -6,6 +6,9 @@ namespace Shackles.App.Tests;
 [TestClass]
 public sealed class WfpEditorCleanupTests
 {
+    private static readonly string[] UnconfirmedCloseWarnings =
+        ["WFP did not confirm that the dynamic Shackles session closed."];
+
     [TestMethod]
     [DataRow(WfpTransportProtocol.Any)]
     [DataRow(WfpTransportProtocol.Icmp)]
@@ -80,6 +83,50 @@ public sealed class WfpEditorCleanupTests
         var error = Assert.ThrowsExactly<WfpWorkspaceView.EditorValidationException>(() =>
             WfpWorkspaceView.ValidateEditorRuleOptions(Rule() with { ExecutablePath = string.Empty }));
         Assert.AreEqual("ExecutablePathTextBox", error.FieldName);
+    }
+
+    [TestMethod]
+    public void ExplorerCopyAsPathQuotesAreAccepted()
+    {
+        var path = typeof(WfpSession).Assembly.Location;
+
+        var normalized = WfpWorkspaceView.ValidateEditorRuleOptions(Rule() with { ExecutablePath = $" \"{path}\" " });
+
+        Assert.AreEqual(System.IO.Path.GetFullPath(path), normalized.ExecutablePath);
+    }
+
+    [TestMethod]
+    public void ConfirmedDynamicCloseReleasesTheSessionEvenWithCleanupWarnings()
+    {
+        var outcome = WfpWorkspaceView.EvaluateCloseResult(
+            new WfpCloseResult(0, 0, false, true, ["Explicit cleanup failed; BFE removed the dynamic session."]));
+
+        Assert.IsTrue(outcome.ReleaseSession);
+        Assert.IsTrue(outcome.ClearRules);
+        Assert.IsEmpty(outcome.AttentionWarnings);
+    }
+
+    [TestMethod]
+    public void UnconfirmedCloseKeepsTheSessionForRetryAfterExplicitRemoval()
+    {
+        var outcome = WfpWorkspaceView.EvaluateCloseResult(
+            new WfpCloseResult(2, 4, true, false, UnconfirmedCloseWarnings));
+
+        Assert.IsFalse(outcome.ReleaseSession, "The engine handle must stay owned so Close can be retried.");
+        Assert.IsTrue(outcome.ClearRules, "Explicitly removed filters must not remain listed as active.");
+        CollectionAssert.AreEqual(UnconfirmedCloseWarnings, outcome.AttentionWarnings.ToArray());
+    }
+
+    [TestMethod]
+    public void UnconfirmedCloseWithoutDetailsStillNeedsAttention()
+    {
+        var outcome = WfpWorkspaceView.EvaluateCloseResult(new WfpCloseResult(0, 0, false, false, []));
+
+        Assert.IsFalse(outcome.ReleaseSession);
+        Assert.IsFalse(outcome.ClearRules, "Rules whose filters were not removed must stay listed.");
+        Assert.HasCount(1, outcome.AttentionWarnings);
+        StringAssert.Contains(outcome.AttentionWarnings[0], "Retry closing");
+        Assert.IsFalse(outcome.AttentionWarnings[0].StartsWith("WFP Blocking:", StringComparison.Ordinal));
     }
 
     private static WfpBlockRuleOptions Rule() => new(

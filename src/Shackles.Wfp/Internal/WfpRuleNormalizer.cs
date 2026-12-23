@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 
@@ -118,6 +120,13 @@ internal static class WfpRuleNormalizer
                 nameof(options));
         }
 
+        if (options.LocalPort == 0 || options.RemotePort == 0)
+        {
+            throw new ArgumentException(
+                "Local and remote ports must be from 1 through 65535.",
+                nameof(options));
+        }
+
         if (options.InterfaceLuid == 0)
         {
             throw new ArgumentException("The selected interface has an invalid LUID.", nameof(options));
@@ -192,18 +201,23 @@ internal static class WfpRuleNormalizer
                 $"The {label} IPv6 network cannot contain a zone index; choose an interface separately.");
         }
 
-        if (!IPAddress.TryParse(addressText, out var address) ||
-            address.AddressFamily is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6))
+        // IPAddress.TryParse also accepts inet_aton forms such as "172.16" (172.0.0.16)
+        // and "010.0.0.1" (8.0.0.1), which would silently install a different network.
+        IPAddress? address;
+        var parsed = addressText.Contains(':')
+            ? TryParseIpv6(addressText, out address)
+            : TryParseDottedDecimalIpv4(addressText, out address);
+        if (!parsed || address is null)
         {
-            throw new ArgumentException($"'{value}' is not a valid {label} IPv4 or IPv6 network.");
+            throw new ArgumentException(
+                $"'{value}' is not a valid {label} IPv4 or IPv6 network. " +
+                "Write IPv4 addresses as four decimal octets without leading zeros, such as 192.0.2.10.");
         }
 
         var bitCount = address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128;
         var prefixLength = bitCount;
         if (slash >= 0 &&
-            (!int.TryParse(text[(slash + 1)..], out prefixLength) ||
-             prefixLength < 0 ||
-             prefixLength > bitCount))
+            !TryParsePrefixLength(text[(slash + 1)..], bitCount, out prefixLength))
         {
             throw new ArgumentException(
                 $"The {label} network prefix length must be between 0 and {bitCount}.");
@@ -225,6 +239,75 @@ internal static class WfpRuleNormalizer
             bytes,
             checked((byte)prefixLength),
             $"{networkAddress}/{prefixLength}");
+    }
+
+    private static bool TryParseDottedDecimalIpv4(
+        string text,
+        [NotNullWhen(true)] out IPAddress? address)
+    {
+        address = null;
+        var octets = text.Split('.');
+        if (octets.Length != 4)
+        {
+            return false;
+        }
+
+        var bytes = new byte[4];
+        for (var index = 0; index < octets.Length; index++)
+        {
+            var octet = octets[index];
+            if (octet.Length is 0 or > 3 ||
+                (octet.Length > 1 && octet[0] == '0') ||
+                !octet.All(char.IsAsciiDigit))
+            {
+                return false;
+            }
+
+            var octetValue = int.Parse(octet, NumberStyles.None, CultureInfo.InvariantCulture);
+            if (octetValue > byte.MaxValue)
+            {
+                return false;
+            }
+
+            bytes[index] = (byte)octetValue;
+        }
+
+        address = new IPAddress(bytes);
+        return true;
+    }
+
+    private static bool TryParseIpv6(
+        string text,
+        [NotNullWhen(true)] out IPAddress? address)
+    {
+        // IPAddress.TryParse also accepts "[2001:db8::1]:443" and silently drops the port.
+        address = null;
+        if (!text.All(character => char.IsAsciiHexDigit(character) || character is ':' or '.'))
+        {
+            return false;
+        }
+
+        if (text.Contains('.') &&
+            !TryParseDottedDecimalIpv4(text[(text.LastIndexOf(':') + 1)..], out _))
+        {
+            return false;
+        }
+
+        return IPAddress.TryParse(text, out address) &&
+            address.AddressFamily == AddressFamily.InterNetworkV6;
+    }
+
+    private static bool TryParsePrefixLength(string text, int bitCount, out int prefixLength)
+    {
+        // NumberStyles.None still tolerates trailing NUL characters.
+        if (text.Length is 0 or > 3 || !text.All(char.IsAsciiDigit))
+        {
+            prefixLength = 0;
+            return false;
+        }
+
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out prefixLength) &&
+            prefixLength <= bitCount;
     }
 
     private static void ApplyPrefix(byte[] bytes, int prefixLength)

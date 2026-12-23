@@ -7,6 +7,7 @@ public sealed class WorkspaceCleanupCoordinatorTests
 {
     private static readonly string[] ExpectedVisits = ["first", "second", "third"];
     private static readonly string[] ExpectedWarnings = ["First: failed", "Second: resource remains"];
+    private static readonly string[] ExpectedPrefixedWarnings = ["WFP Blocking: first", "WFP Blocking: second"];
     [TestMethod]
     public async Task FailedWorkspaceDoesNotPreventRemainingCleanup()
     {
@@ -19,6 +20,17 @@ public sealed class WorkspaceCleanupCoordinatorTests
         ]);
         CollectionAssert.AreEqual(ExpectedVisits, visited);
         CollectionAssert.AreEqual(ExpectedWarnings, warnings.ToArray());
+    }
+
+    [TestMethod]
+    public async Task EveryUnprefixedWorkspaceWarningIsPrefixedOnce()
+    {
+        var warnings = await WorkspaceCleanupCoordinator.CloseAsync(
+        [
+            ("WFP Blocking", () => Task.FromResult<IReadOnlyList<string>>(["first", "second"]))
+        ]);
+
+        CollectionAssert.AreEqual(ExpectedPrefixedWarnings, warnings.ToArray());
     }
 
     [TestMethod]

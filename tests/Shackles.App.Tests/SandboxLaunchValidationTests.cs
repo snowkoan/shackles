@@ -41,16 +41,55 @@ public sealed class SandboxLaunchValidationTests
     }
 
     [TestMethod]
-    public async Task MissingExecutableKeepsTheExistingNotice()
+    public async Task MissingExecutableShowsANotice()
     {
-        await AssertInvalidPaths(MissingPath(), string.Empty, "The selected executable no longer exists.");
+        await AssertInvalidPaths(MissingPath(), string.Empty, "The selected executable does not exist.");
     }
 
     [TestMethod]
-    public async Task MissingWorkingDirectoryKeepsTheExistingNotice()
+    public async Task MissingWorkingDirectoryShowsANotice()
     {
         await AssertInvalidPaths(typeof(SandboxLaunchValidation).Assembly.Location, MissingPath(),
-            "The selected working directory no longer exists.");
+            "The selected working directory does not exist.");
+    }
+
+    [TestMethod]
+    public async Task QuotedPathsFromExplorerAreAccepted()
+    {
+        await SandboxWorkspaceLifecycleTests.OnUi(() =>
+        {
+            var executable = typeof(SandboxLaunchValidation).Assembly.Location;
+            var workingDirectory = Path.GetDirectoryName(executable)!;
+            var notice = string.Empty;
+            Assert.IsTrue(SandboxLaunchValidation.ValidatePaths(
+                $" \"{executable}\" ",
+                $"\"{workingDirectory}\"",
+                new TextBox(), new TextBox(), message => notice = message));
+            Assert.AreEqual(string.Empty, notice);
+            return Task.CompletedTask;
+        });
+    }
+
+    [TestMethod]
+    [DataRow("  C:\\Data  ", "C:\\Data")]
+    [DataRow("\"C:\\Program Files\\App\\app.exe\"", "C:\\Program Files\\App\\app.exe")]
+    [DataRow(" \" C:\\Data \" ", "C:\\Data")]
+    [DataRow("\"", "\"")]
+    [DataRow("", "")]
+    [DataRow(null, "")]
+    public void PathInputRemovesSurroundingWhitespaceAndOneQuotePair(string? input, string expected)
+    {
+        Assert.AreEqual(expected, PathInput.Clean(input));
+    }
+
+    [TestMethod]
+    public void NormalizedFullPathsIgnoreTrailingSeparatorsAndQuotes()
+    {
+        var directory = Path.GetTempPath();
+        var expected = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        Assert.AreEqual(expected, PathInput.NormalizeFullPath(directory));
+        Assert.AreEqual(expected, PathInput.NormalizeFullPath($"\"{directory}\""));
+        Assert.AreEqual(expected, PathInput.NormalizeFullPath(expected));
     }
 
     [TestMethod]
@@ -81,8 +120,13 @@ public sealed class SandboxLaunchValidationTests
         registry.AccessIndex = 1;
         registry.ViewIndex = 1;
         registry.ViewIndex = 1;
-        Assert.HasCount(2, registryNotices);
-        Assert.IsTrue(registryNotices.All(name => name == nameof(registry.Summary)));
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                nameof(registry.AccessIndex), nameof(registry.Summary),
+                nameof(registry.ViewIndex), nameof(registry.Summary)
+            },
+            registryNotices);
         StringAssert.Contains(registry.Summary, "Read and write");
         StringAssert.Contains(registry.Summary, "32-bit view");
 
@@ -92,9 +136,18 @@ public sealed class SandboxLaunchValidationTests
         rule.AccessIndex = 0;
         rule.AccessIndex = 1;
         rule.AccessIndex = 1;
-        Assert.HasCount(1, ruleNotices);
-        Assert.AreEqual(nameof(rule.AccessSummary), ruleNotices.Single());
+        CollectionAssert.AreEqual(
+            new[] { nameof(rule.AccessIndex), nameof(rule.AccessSummary) },
+            ruleNotices);
         Assert.AreEqual("Read only", rule.AccessSummary);
+
+        var file = new AppContainerFileGrantDraft("C:\\Example", isDirectory: true, 0);
+        var fileNotices = new List<string?>();
+        file.PropertyChanged += (_, args) => fileNotices.Add(args.PropertyName);
+        file.AccessIndex = 0;
+        file.AccessIndex = 2;
+        file.AccessIndex = 2;
+        CollectionAssert.AreEqual(new[] { nameof(file.AccessIndex) }, fileNotices);
     }
 
     private static string MissingPath() => Path.Combine(Path.GetTempPath(), $"Shackles-missing-{Guid.NewGuid():N}");

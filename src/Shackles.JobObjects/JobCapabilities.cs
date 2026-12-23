@@ -1,3 +1,5 @@
+using Shackles.JobObjects.Interop;
+
 namespace Shackles.JobObjects;
 
 public enum JobFeatureSupport
@@ -37,6 +39,9 @@ public sealed record JobCapabilities
     public required JobFeatureCapability CompletionPortAssociation { get; init; }
 
     public required JobFeatureCapability SecurityLimits { get; init; }
+
+    /// <summary>Processor groups active on this system, or zero when Windows could not report them.</summary>
+    public ushort ActiveProcessorGroupCount { get; init; }
 
     public static JobCapabilities Detect()
     {
@@ -90,7 +95,8 @@ public sealed record JobCapabilities
                 "Completion ports are lifecycle and notification plumbing, not a restriction."),
             SecurityLimits = new JobFeatureCapability(
                 JobFeatureSupport.Unsupported,
-                "JobObjectSecurityLimitInformation is deprecated and unsupported on modern Windows.")
+                "JobObjectSecurityLimitInformation is deprecated and unsupported on modern Windows."),
+            ActiveProcessorGroupCount = NativeMethods.GetActiveProcessorGroupCount()
         };
     }
 

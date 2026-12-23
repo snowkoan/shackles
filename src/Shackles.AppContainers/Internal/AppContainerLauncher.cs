@@ -4,6 +4,12 @@ using Shackles.Internal;
 
 namespace Shackles.AppContainers.Internal;
 
+internal sealed record AppContainerLaunchRequest(
+    string ExecutablePath,
+    string? WorkingDirectory,
+    string CommandLine,
+    bool IncludeTargetDirectoryGrant);
+
 internal static class AppContainerLauncher
 {
     private const nuint ProcThreadAttributeSecurityCapabilities = 0x00020009;
@@ -11,21 +17,13 @@ internal static class AppContainerLauncher
     private const nuint ProcThreadAttributeAllApplicationPackagesPolicy = 0x0002000F;
     private const uint ProcessCreationChildProcessRestricted = 1;
     private const uint ProcessCreationAllApplicationPackagesOptOut = 1;
+    private const uint TokenDuplicate = 0x0002;
     private const uint TokenQuery = 0x0008;
 
-    internal static unsafe TrackedAppContainerProcess Launch(
-        AppContainerIdentity identity,
-        IReadOnlyList<byte[]> capabilitySids,
-        AppContainerSandboxOptions sandboxOptions,
-        AppContainerLaunchOptions launchOptions,
-        IReadOnlyList<string> warnings)
+    internal static AppContainerLaunchRequest Prepare(
+        AppContainerLaunchOptions launchOptions)
     {
-        ArgumentNullException.ThrowIfNull(identity);
-        ArgumentNullException.ThrowIfNull(capabilitySids);
-        ArgumentNullException.ThrowIfNull(sandboxOptions);
         ArgumentNullException.ThrowIfNull(launchOptions);
-        ArgumentNullException.ThrowIfNull(warnings);
-
         var executablePath = ValidateExecutable(launchOptions.FileName);
         var workingDirectory =
             ValidateWorkingDirectory(launchOptions.WorkingDirectory);
@@ -33,17 +31,29 @@ internal static class AppContainerLauncher
             throw new ArgumentException(
                 "Arguments cannot be null.",
                 nameof(launchOptions));
-        if (arguments.Contains('\0', StringComparison.Ordinal))
-        {
-            throw new ArgumentException(
-                "Arguments cannot contain a null character.",
-                nameof(launchOptions));
-        }
+        return new AppContainerLaunchRequest(
+            executablePath,
+            workingDirectory,
+            WindowsArgumentQuoting.BuildCommandLine(executablePath, arguments),
+            launchOptions.IncludeTargetDirectoryGrant);
+    }
 
-        var commandLine = string.Concat(
-            WindowsArgumentQuoting.QuoteArgument(executablePath),
-            string.IsNullOrWhiteSpace(arguments) ? string.Empty : " " + arguments);
-        var mutableCommandLine = string.Concat(commandLine, '\0').ToCharArray();
+    internal static unsafe TrackedAppContainerProcess Launch(
+        AppContainerIdentity identity,
+        IReadOnlyList<byte[]> capabilitySids,
+        AppContainerSandboxOptions sandboxOptions,
+        AppContainerLaunchRequest request,
+        IReadOnlyList<string> warnings)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(capabilitySids);
+        ArgumentNullException.ThrowIfNull(sandboxOptions);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(warnings);
+
+        var executablePath = request.ExecutablePath;
+        var workingDirectory = request.WorkingDirectory;
+        var mutableCommandLine = string.Concat(request.CommandLine, '\0').ToCharArray();
 
         var sidAllocations = new List<nint>();
         nint capabilityArray = 0;
@@ -169,7 +179,7 @@ internal static class AppContainerLauncher
             {
                 if (NativeMethods.OpenProcessTokenRaw(
                         NativeMethods.GetCurrentProcess(),
-                        TokenQuery,
+                        TokenQuery | TokenDuplicate,
                         out var rawEnvironmentToken) == 0)
                 {
                     throw AppContainerException.FromWin32(
@@ -307,6 +317,18 @@ internal static class AppContainerLauncher
             throw new FileNotFoundException(
                 "The executable was not found.",
                 path);
+        }
+
+        var extension = Path.GetExtension(path);
+        if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                "Batch scripts (.bat and .cmd) cannot be launched directly. " +
+                "Windows runs them through cmd.exe, which parses the command " +
+                "line differently from other programs, so the arguments would " +
+                "not reach the script as entered.",
+                nameof(fileName));
         }
 
         return path;

@@ -13,6 +13,12 @@ public sealed record ProcessIdentityCaptureResult(
     JobOperationError? Error)
 {
     public bool Succeeded => Identity.HasValue && Error is null;
+
+    /// <summary>
+    /// The Win32 image path read through the same process handle as the creation time, so it describes
+    /// the identified process rather than a later owner of the PID. Null when Windows did not return it.
+    /// </summary>
+    public string? ImagePath { get; init; }
 }
 
 public enum JobOperation
@@ -42,7 +48,14 @@ public sealed record ProcessAssignmentResult(
 
 public sealed record ProcessLaunchOptions(string FileName)
 {
+    /// <summary>Arguments quoted individually for CommandLineToArgvW parsing. Cannot be combined with ArgumentText.</summary>
     public IReadOnlyList<string> Arguments { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Argument text appended unchanged after the quoted executable path, so the target receives exactly
+    /// what the user typed. Cannot be combined with a non-empty Arguments list.
+    /// </summary>
+    public string? ArgumentText { get; init; }
 
     public string? WorkingDirectory { get; init; }
 

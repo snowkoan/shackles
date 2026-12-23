@@ -1,33 +1,34 @@
-using System.Text;
 using Shackles.Internal;
 
 namespace Shackles.JobObjects.Internal;
 
 internal static class WindowsCommandLine
 {
-    internal static string Build(string executablePath, IReadOnlyList<string> arguments)
+    internal const string BatchScriptRejectedMessage =
+        "Batch scripts (.bat and .cmd) cannot be launched. CreateProcess runs them through cmd.exe, whose " +
+        "quoting rules differ from normal argument parsing, so argument text could be reinterpreted as commands.";
+
+    internal static string Build(string executablePath, ProcessLaunchOptions options)
     {
-        ArgumentNullException.ThrowIfNull(arguments);
-        var result = new StringBuilder();
-        WindowsArgumentQuoting.AppendQuotedArgument(result, executablePath);
-
-        foreach (var argument in arguments)
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Arguments);
+        if (options.ArgumentText is null)
         {
-            ArgumentNullException.ThrowIfNull(argument);
-            if (argument.Contains('\0', StringComparison.Ordinal))
-            {
-                throw new ArgumentException("A process argument cannot contain a null character.", nameof(arguments));
-            }
-
-            result.Append(' ');
-            WindowsArgumentQuoting.AppendQuotedArgument(result, argument);
+            return WindowsArgumentQuoting.BuildCommandLine(executablePath, options.Arguments);
         }
 
-        if (result.Length > 32_766)
+        if (options.Arguments.Count > 0)
         {
-            throw new ArgumentException("The Windows command line must be shorter than 32,767 characters.", nameof(arguments));
+            throw new ArgumentException("Specify either Arguments or ArgumentText, not both.", nameof(options));
         }
 
-        return result.ToString();
+        return WindowsArgumentQuoting.BuildCommandLine(executablePath, options.ArgumentText);
+    }
+
+    internal static bool IsBatchScript(string executablePath)
+    {
+        var extension = Path.GetExtension(executablePath);
+        return extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase);
     }
 }

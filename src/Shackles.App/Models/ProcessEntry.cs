@@ -28,7 +28,8 @@ internal sealed record ProcessIdentity(int ProcessId, long CreationTimeUtcFileTi
 
 internal sealed record ProcessIdentityCaptureResult(
     long? CreationTimeUtcFileTime,
-    ProcessIdentityQueryFailure? Failure);
+    ProcessIdentityQueryFailure? Failure,
+    string? ImagePath = null);
 
 internal sealed record ProcessIdentityQueryFailure(
     string Operation,

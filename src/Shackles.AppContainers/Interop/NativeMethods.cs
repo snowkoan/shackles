@@ -178,7 +178,7 @@ internal static partial class NativeMethods
     [LibraryImport(Advapi32)]
     internal static partial int RegCloseKey(nint key);
 
-    [LibraryImport(Advapi32)]
+    [LibraryImport(Advapi32, SetLastError = true)]
     internal static partial int GetAce(nint acl, uint index, out nint ace);
 
     [LibraryImport(Advapi32, SetLastError = true)]

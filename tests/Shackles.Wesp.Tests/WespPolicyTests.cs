@@ -324,6 +324,136 @@ public sealed class WespPolicyTests
     }
 
     [TestMethod]
+    [DataRow(@"HKU\{0}\Software")]
+    [DataRow(@"HKEY_USERS\{0}\software")]
+    [DataRow(@"\REGISTRY\USER\{0}")]
+    [DataRow(@"\REGISTRY\USER\{0}\Software")]
+    public void NormalizeUserHiveRootAndSoftwareAlsoCoverTheSeparateClassesHive(string format)
+    {
+        const string sid = "S-1-5-21-1000000000-2000000000-3000000000-1001";
+
+        var normalized = WespPolicyNormalizer.Normalize(EmptyPolicy() with
+        {
+            BlockedRegistryKeys = [string.Format(System.Globalization.CultureInfo.InvariantCulture, format, sid)]
+        });
+
+        Assert.HasCount(2, normalized.BlockedRegistryKeys);
+        Assert.IsTrue(normalized.BlockedRegistryKeys.Contains(
+            $@"\REGISTRY\USER\{sid}_Classes",
+            StringComparer.OrdinalIgnoreCase));
+    }
+
+    [TestMethod]
+    [TestCategory("WindowsIntegration")]
+    public void NormalizeHkcuSoftwareAlsoCoversTheCurrentUserClassesHive()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User?.Value;
+        Assert.IsNotNull(sid);
+
+        var normalized = WespPolicyNormalizer.Normalize(EmptyPolicy() with
+        {
+            ReadOnlyRegistryKeys = [@"HKCU\Software"]
+        });
+
+        CollectionAssert.AreEquivalent(
+            new[] { $@"\REGISTRY\USER\{sid}\Software", $@"\REGISTRY\USER\{sid}_Classes" },
+            normalized.ReadOnlyRegistryKeys.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(@"HKU\S-1-5-21-1000000000-2000000000-3000000000-1001\Software\Vendor")]
+    [DataRow(@"HKU\S-1-5-21-1000000000-2000000000-3000000000-1001\Environment")]
+    [DataRow(@"HKU\S-1-5-21-1000000000-2000000000-3000000000-1001_Classes")]
+    [DataRow(@"\REGISTRY\USER\.DEFAULT")]
+    public void NormalizeDoesNotAddClassesHiveBelowSoftwareOrForNonSidHives(string keyPath)
+    {
+        var normalized = WespPolicyNormalizer.Normalize(EmptyPolicy() with
+        {
+            BlockedRegistryKeys = [keyPath]
+        });
+
+        Assert.HasCount(1, normalized.BlockedRegistryKeys);
+    }
+
+    [TestMethod]
+    public void NormalizeResolvesDotSegmentsInExtendedLengthPaths()
+    {
+        var directory = CreateTemporaryDirectory();
+
+        var normalized = WespPolicyNormalizer.Normalize(EmptyPolicy() with
+        {
+            BlockedFilePaths = [$@"\\?\{directory}\child\.."],
+            ReadOnlyFilePaths = [$@"\??\{directory}"]
+        });
+
+        Assert.AreEqual(directory, normalized.BlockedFilePaths[0], ignoreCase: true);
+        Assert.IsEmpty(normalized.ReadOnlyFilePaths);
+    }
+
+    [TestMethod]
+    [DataRow(@"\\.\{0}", @"\\.\")]
+    [DataRow(@"\\?\Volume{{00000000-0000-0000-0000-000000000000}}\Data", "Volume GUID")]
+    [DataRow(@"\\?\GLOBALROOT\Device\HarddiskVolume1\Data", "GLOBALROOT")]
+    [DataRow(@"\\?\pipe\shackles", "drive-letter")]
+    public void NormalizeRejectsDevicePathsThatWespCannotMatch(string format, string expectedMessage)
+    {
+        var path = string.Format(System.Globalization.CultureInfo.InvariantCulture, format, CreateTemporaryDirectory());
+
+        var exception = Assert.ThrowsExactly<WespException>(() =>
+            WespPolicyNormalizer.Normalize(EmptyPolicy() with
+            {
+                BlockedFilePaths = [path]
+            }));
+
+        Assert.AreEqual(WespOperation.ValidatePolicy, exception.Operation);
+        StringAssert.Contains(exception.Message, expectedMessage);
+    }
+
+    [TestMethod]
+    [DataRow("setup.bat")]
+    [DataRow("SETUP.CMD")]
+    public void NormalizeRootExecutableRejectsBatchScripts(string fileName)
+    {
+        var script = Path.Combine(CreateTemporaryDirectory(), fileName);
+        File.WriteAllText(script, "@echo off");
+
+        var exception = Assert.ThrowsExactly<WespException>(() =>
+            WespPolicyNormalizer.NormalizeRootExecutable(script));
+
+        Assert.AreEqual(WespOperation.ValidatePolicy, exception.Operation);
+        StringAssert.Contains(exception.Message, "cmd.exe");
+    }
+
+    [TestMethod]
+    public void NormalizeRootExecutableRejectsAlternateDataStreams()
+    {
+        var exception = Assert.ThrowsExactly<WespException>(() =>
+            WespPolicyNormalizer.NormalizeRootExecutable(
+                Path.Combine(Environment.SystemDirectory, "notepad.exe:payload")));
+
+        StringAssert.Contains(exception.Message, "alternate data stream");
+    }
+
+    [TestMethod]
+    [DataRow(@"HKCU\Software\Vendor", true)]
+    [DataRow(@"  hkey_current_user ", true)]
+    [DataRow(@"Computer\HKCR\.txt", true)]
+    [DataRow(@"HKEY_CLASSES_ROOT", true)]
+    [DataRow(@"HKLM\Software\Vendor", false)]
+    [DataRow(@"HKU\S-1-5-18\Software", false)]
+    [DataRow(@"\REGISTRY\USER\S-1-5-18", false)]
+    public void ReferencesCurrentUserHiveDetectsHkcuAndHkcrRules(string keyPath, bool expected)
+    {
+        Assert.AreEqual(
+            expected,
+            WespPolicyNormalizer.ReferencesCurrentUserHive(EmptyPolicy() with
+            {
+                ReadOnlyRegistryKeys = [keyPath]
+            }));
+    }
+
+    [TestMethod]
     [DataRow("plain", "\"plain\"")]
     [DataRow("ends-with\\", "\"ends-with\\\\\"")]
     [DataRow("has \"quote\"", "\"has \\\"quote\\\"\"")]

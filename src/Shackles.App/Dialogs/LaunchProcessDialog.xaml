@@ -42,10 +42,10 @@
                        FontWeight="SemiBold"
                        Content="_Arguments" />
                 <TextBox x:Name="ArgumentsBox"
-                         AutomationProperties.HelpText="Arguments are passed to the executable without invoking a command shell." />
+                         AutomationProperties.HelpText="The argument text is passed to the executable exactly as typed, without invoking a command shell." />
                 <TextBlock Margin="0,5,0,0"
                            Style="{StaticResource CaptionStyle}"
-                           Text="Arguments are passed directly to CreateProcess; Shackles never invokes cmd.exe or PowerShell." />
+                           Text="The argument text is passed to the executable exactly as typed; Shackles never invokes cmd.exe or PowerShell. Batch scripts (.bat, .cmd) are rejected because Windows would run them through cmd.exe." />
             </StackPanel>
 
             <StackPanel Grid.Row="3" Margin="0,13,0,0">

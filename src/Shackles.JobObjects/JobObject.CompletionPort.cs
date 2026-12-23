@@ -20,8 +20,7 @@ public sealed partial class JobObject
     private Channel<JobNotificationEventArgs>? _notificationEvents;
     private Task? _notificationDispatcher;
     private CancellationTokenSource? _notificationDispatcherCancellation;
-    private volatile bool _stopNotificationLoop;
-    private volatile bool _notificationLoopAlive;
+    private NotificationLoopState? _notificationLoopState;
     private volatile bool _notificationCallbacksEnabled;
     private int _notificationCallbackThreadId;
     private long _droppedNotificationEventCount;
@@ -56,12 +55,15 @@ public sealed partial class JobObject
         {
             lock (_notificationGate)
             {
-                return _notificationLoopAlive && _completionPort is { IsInvalid: false, IsClosed: false }
+                return IsNotificationLoopActive
                     ? JobNotificationDeliveryMode.OwnedCompletionPort
                     : JobNotificationDeliveryMode.SampledQueryOnly;
             }
         }
     }
+
+    private bool IsNotificationLoopActive =>
+        _notificationLoopState is { Exited: false } && _completionPort is { IsInvalid: false, IsClosed: false };
 
     /// <summary>
     /// Creates, associates, owns, and consumes a private I/O completion port. New jobs call this
@@ -74,9 +76,18 @@ public sealed partial class JobObject
         lock (_notificationGate)
         {
             ThrowIfDisposed();
-            if (_notificationLoopAlive && _completionPort is { IsInvalid: false, IsClosed: false })
+            if (IsNotificationLoopActive)
             {
                 return;
+            }
+
+            // The loop's class-34 acknowledgement needs JOB_OBJECT_QUERY; without it soft-limit
+            // delivery would stop after the first packet.
+            if (Capabilities.CompletionPortAssociation.Support == JobFeatureSupport.Unsupported)
+            {
+                throw new UnsupportedJobFeatureException(
+                    nameof(JobCapabilities.CompletionPortAssociation),
+                    Capabilities.CompletionPortAssociation.Reason);
             }
 
             if (_completionPort is not null)
@@ -98,6 +109,7 @@ public sealed partial class JobObject
             }
 
             var associated = false;
+            var state = new NotificationLoopState();
             try
             {
                 var association = new NativeAssociateCompletionPort
@@ -109,18 +121,18 @@ public sealed partial class JobObject
                 associated = true;
 
                 EnsureNotificationDispatcherCore();
-                _stopNotificationLoop = false;
-                _notificationLoopAlive = true;
-                _completionPort = port;
-                _notificationLoop = Task.Factory.StartNew(
-                    () => RunNotificationLoop(port),
+                var loop = Task.Factory.StartNew(
+                    () => RunNotificationLoop(port, state),
                     CancellationToken.None,
                     TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
                     TaskScheduler.Default);
+                _notificationLoopState = state;
+                _completionPort = port;
+                _notificationLoop = loop;
             }
             catch
             {
-                _notificationLoopAlive = false;
+                state.StopRequested = true;
                 if (associated)
                 {
                     DetachCompletionPortNoThrow();
@@ -132,11 +144,11 @@ public sealed partial class JobObject
         }
     }
 
-    private void RunNotificationLoop(SafeCompletionPortHandle port)
+    internal void RunNotificationLoop(SafeCompletionPortHandle port, NotificationLoopState state)
     {
         try
         {
-            while (!_stopNotificationLoop)
+            while (!state.StopRequested)
             {
                 var succeeded = NativeMethods.GetQueuedCompletionStatus(
                     port,
@@ -146,7 +158,7 @@ public sealed partial class JobObject
                     CompletionPollMilliseconds);
                 var error = Marshal.GetLastPInvokeError();
 
-                if (_stopNotificationLoop ||
+                if (state.StopRequested ||
                     (message == CompletionStopMessage && completionKey == StopCompletionKey))
                 {
                     return;
@@ -196,9 +208,13 @@ public sealed partial class JobObject
                     DateTimeOffset.UtcNow));
             }
         }
+        catch (ObjectDisposedException)
+        {
+            // A stop that timed out waiting for this loop has since closed its port or the job handle.
+        }
         finally
         {
-            _notificationLoopAlive = false;
+            state.Exited = true;
         }
     }
 
@@ -274,7 +290,11 @@ public sealed partial class JobObject
             return;
         }
 
-        _stopNotificationLoop = true;
+        if (_notificationLoopState is { } state)
+        {
+            state.StopRequested = true;
+        }
+
         DetachCompletionPortNoThrow();
 
         if (!port.IsInvalid && !port.IsClosed)
@@ -295,7 +315,7 @@ public sealed partial class JobObject
         }
 
         port.Dispose();
-        _notificationLoopAlive = false;
+        _notificationLoopState = null;
         _notificationLoop = null;
         _completionPort = null;
     }
@@ -376,5 +396,27 @@ public sealed partial class JobObject
         return hasProcessId && messageValue > 0 && (nuint)messageValue <= int.MaxValue
             ? (int)messageValue
             : null;
+    }
+
+    /// <summary>
+    /// Owned by exactly one loop. A loop that outlives its stop timeout must not clear or observe the
+    /// stop and liveness flags of a loop started after it.
+    /// </summary>
+    internal sealed class NotificationLoopState
+    {
+        private volatile bool _stopRequested;
+        private volatile bool _exited;
+
+        public bool StopRequested
+        {
+            get => _stopRequested;
+            set => _stopRequested = value;
+        }
+
+        public bool Exited
+        {
+            get => _exited;
+            set => _exited = value;
+        }
     }
 }

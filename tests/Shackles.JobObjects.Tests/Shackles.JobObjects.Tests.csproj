@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <AssemblyName>Shackles.JobObjects.Tests</AssemblyName>
     <RootNamespace>Shackles.JobObjects.Tests</RootNamespace>
     <IsPackable>false</IsPackable>
@@ -22,7 +22,7 @@
 
   <Target Name="CopyTestWorker" AfterTargets="Build">
     <ItemGroup>
-      <_TestWorkerFiles Include="$(MSBuildProjectDirectory)\..\Shackles.TestWorker\bin\$(Configuration)\net10.0-windows\Shackles.TestWorker.*" />
+      <_TestWorkerFiles Include="$(MSBuildProjectDirectory)\..\Shackles.TestWorker\bin\$(Configuration)\$(TargetFramework)\Shackles.TestWorker.*" />
     </ItemGroup>
     <Copy SourceFiles="@(_TestWorkerFiles)"
           DestinationFolder="$(TargetDir)"

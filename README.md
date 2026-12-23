@@ -13,7 +13,7 @@ It is intentionally an exploration workbench, not only a polished wrapper around
 | **Job Objects** | Attach or launch | Job limits and telemetry | Session-owned kernel object; assignment cannot be undone |
 | **App Containers** | Launch only | AppContainer/LPAC identity, capabilities, and resource grants | Reusable profile/SID; file access through temporary ACLs or experimental BFS; registry access through ACLs |
 | **Experimental Sandboxes** | Launch only | Experimental identity, path, network, and UI policy | Dynamically probed; no host ACL changes |
-| **WESP Blocking (preview)** | Attach or launch | Block or make read-only selected folders and registry keys; optionally block UNC paths; block selected child executable names | Client-session rules scoped by process context; no persistent permission changes |
+| **WESP Blocking (preview)** | Attach, or launch as the signed-in user (elevated only on request) | Block or make read-only selected folders and registry keys; optionally block UNC paths; block selected child executable names | Client-session rules scoped by process context; no persistent permission changes |
 | **WFP Blocking** | Full-path application identity | Block inbound/outbound ALE authorization; optionally scope by user, IP/CIDR, protocol, port, or interface | Dynamic BFE session; explicit normal cleanup and automatic crash cleanup |
 
 The workspaces are not interchangeable. Job Objects and WESP Blocking can accept
@@ -150,10 +150,10 @@ dotnet publish src\Shackles.App\Shackles.App.csproj `
 
 The **Windows Endpoint Security Platform (WESP)** is a preview Windows
 enforcement framework. Shackles uses it as a deliberately small, default-allow
-blocking proof of concept: a launched or selected running program keeps the
-current user's normal access, and configured WESP rules subtract selected file,
-registry, and child-process operations. This is **WESP Blocking**, not a general
-sandbox.
+blocking proof of concept: a launched root starts with the signed-in user's
+standard (non-elevated) token, a selected running program keeps the token it
+already has, and configured WESP rules subtract selected file, registry, and
+child-process operations. This is **WESP Blocking**, not a general sandbox.
 
 See the [WESP Blocking design and usage guide](docs/WESP-BLOCKING.md) for the
 complete rule semantics, lifecycle, compatibility strategy, troubleshooting,
@@ -197,23 +197,30 @@ Windows Insider Beta enablement route and retail code-integrity requirements.
    `\\server\share`.
 3. On **Registry**, add a key as **Blocked** or **Read-only**. The key need not
    exist yet; HKCU, HKLM, HKCR, HKU, and canonical `\REGISTRY\MACHINE` or
-   `\REGISTRY\USER` paths are accepted.
+   `\REGISTRY\USER` paths are accepted. HKCU and HKCR follow the account running
+   Shackles; Shackles warns when that is not the desktop user.
 4. On **Child applications**, enter an executable name such as `powershell.exe`,
    or browse or paste a full path as a convenience. The file does not need to
    exist; Shackles keeps only its final name. Matching is case-insensitive but
    otherwise exact, including the extension and regardless of folder.
 5. To launch a new root, choose its executable, optional arguments, and optional
    working directory, then select **Start WESP Blocking and launch**. The root is
-   created suspended and runs only after WESP has tagged it.
+   created suspended and runs only after WESP has tagged it. Batch scripts must be
+   started through `cmd.exe /c`. **Launch elevated (inherits Shackles'
+   administrator token)** is off by default; see
+   [Root launch token](#root-launch-token) below.
 6. To use a process that is already running, select **Start WESP Blocking with
    running processes…**, then search or refresh the shared running-process picker
    also used by Job Objects and select one or more processes. The root executable
    is optional for this path. While a session is active, use **Apply to running
    processes…** to add more.
 7. Inspect **Processes using this session** and **Session activity**. The activity
-   feed includes the process and observed target for blocked operations and
-   records selected processes plus newly created root and child processes. Use
-   **Save logs…** to export the retained feed as a UTF-8 tab-separated file.
+   feed includes the process and observed target for blocked file and registry
+   operations and records selected processes plus newly created root and child
+   processes. Child-launch rows name the process that started the child and show
+   the child (**Blocked child** or **Child process**) on the target line. If WESP
+   does not report that process, the row names only the child. Use **Save
+   logs…** to export the retained feed as a UTF-8 tab-separated file.
    Select **Close blocking session** when finished. Selected existing processes
    remain running; Shackles requests termination only of roots it launched.
 
@@ -222,9 +229,32 @@ Windows Insider Beta enablement route and retail code-integrity requirements.
 | Blocked folder | Denies the configured blockable reads, opens, mappings, changes, enumeration, and named-stream access on the folder and descendants. |
 | Read-only folder | Allows ordinary reads; denies creation, replacement, truncation, write-capable opens, later writes, writable mappings, deletes, renames, and other configured changes. |
 | Block UNC paths | Applies blocked-folder behavior to MUP-backed UNC paths and descendants. |
-| Blocked registry key | Denies the configured reads and mutations on the key and descendants. |
-| Read-only registry key | Allows supported queries/enumeration while denying create/open-for-write and configured mutations. |
+| Blocked registry key | Denies the configured reads and mutations on the key and descendants, and renaming any ancestor key up to the hive key. |
+| Read-only registry key | Allows supported queries/enumeration while denying create/open-for-write, configured mutations, and ancestor-key renames. |
 | Blocked child application | Denies child creation when the image's final executable name matches, regardless of path. |
+
+A user hive root or its `Software` key also covers that user's separate
+`<SID>_Classes` hive. Folder paths may use drive-letter, UNC, `\\?\`, or `\??\`
+forms; device (`\\.\`), volume GUID, and `GLOBALROOT` paths are rejected because
+rules written that way would never match.
+
+### Root launch token
+
+Shackles must be elevated to connect to WESP, but rules match the session's
+process context, not the target's token. By default an elevated Shackles
+therefore starts the root as a child of the signed-in user's desktop shell, so
+the root receives the shell's standard token while Shackles still creates it
+suspended and tags it. Shackles first confirms that the shell runs as the same
+account and is not elevated; if no such shell exists (for example, Explorer is
+not running, User Account Control is off, the built-in Administrator is signed
+in, or Shackles was elevated with another account), the launch fails with an
+explanation.
+
+Selecting **Launch elevated** instead gives the root Shackles' administrator
+token. Outside the configured rules it can then change machine-wide locations
+such as HKLM and Program Files, and it can end Shackles, which disconnects the
+WESP client and removes every rule in the session. The launch notice and
+activity row state which token the root received.
 
 ### Design and lifecycle summary
 
@@ -245,17 +275,25 @@ Block enforcement is synchronous. **Session activity** records root launches and
 selected running processes directly, and receives blocked operations and
 successful child creation through asynchronous, best-effort WESP notifications.
 With a validated notification layout, each blocked entry identifies both the
-observed target and the configured rule that matched. The retained feed can be
-saved after the session closes as a UTF-8 tab-separated log with session and
-policy context.
+observed target and the configured rule that matched. The capture status keeps
+session-wide counts of dropped, undecodable, and unmatched notifications and of
+notification buffers that stopped. The retained feed can be saved after the
+session closes as a UTF-8 tab-separated log with session and policy context;
+fields that a spreadsheet would treat as formulas are prefixed with an
+apostrophe, and an existing file is replaced only after the new log is written.
+
+Shackles loads the WESP client DLL once per process. If **Refresh support**
+selects a different copy afterward, it asks for a restart instead of mixing two
+copies.
 
 Closing first requests termination of roots launched by Shackles, then removes
 the rules, disconnects, and unregisters the client. Processes selected while
 already running are never terminated by session close. Selected processes and
 descendants may therefore continue unrestricted after rule removal. If a
 launched root remains, or live callback state cannot safely be released,
-Shackles retains the session for retry and shows **CLEANUP NEEDED**. Other close
-errors are still reported even if the session has closed.
+Shackles retains the session for retry and shows **CLEANUP NEEDED**; selected
+processes stay listed because the rules still apply to them. Other close errors
+are still reported even if the session has closed.
 
 WESP layouts may change. Shackles displays the connected client version but does
 not reject it solely by version. It checks required exports, event capabilities,
@@ -315,20 +353,20 @@ without relying on a friendly filename.
 
 ## App Containers workspace
 
-Each sandbox creates a unique profile and SID on its first successful launch and reuses that identity later. The workspace supports AppContainer or LPAC isolation, child and environment policy, network and resource capabilities, `enterpriseAuthentication`, named capabilities, and explicit file or registry grants.
+Each sandbox creates a unique profile and SID on its first successful launch and reuses that identity later. The workspace supports AppContainer or LPAC isolation, child and environment policy, network and resource capabilities, `enterpriseAuthentication`, additional capability names entered one per line, and explicit file or registry grants. Windows derives a capability SID from any name, so a misspelled capability name is accepted but grants nothing. Batch scripts (`.bat` and `.cmd`) cannot be launched directly because Windows runs them through `cmd.exe`, which parses arguments differently from other programs.
 
 File access has two explicit backends:
 
 - **Host ACL grants** add a temporary allow ACE for the sandbox SID.
 - **Brokered File System (BFS)** asks Windows to broker selected paths without changing their ACLs.
 
-Registry grants always use temporary ACL entries. Drafts do not change host state. Shackles journals cleanup intent before applying ACL or BFS policy, releases resource policy when the final directly tracked process exits, and reapplies it for a later launch. Closing the tab or app also terminates directly tracked processes and deletes the generated profile. Incomplete cleanup keeps a **CLEANUP NEEDED** tab with **Retry cleanup**; the next run also attempts journal recovery. Support checks and recovery start in the background when the workspace first opens.
+Registry grants always use temporary ACL entries. A registry grant covers the selected key and its subkeys, including existing ones; a whole hive such as `HKCU` cannot be granted. Keys are checked when added and can be entered with full or abbreviated root names or pasted from Registry Editor's address bar. Shackles refuses to grant access to an object that has no ACL (a NULL DACL), because everyone already has full access to it. Drafts do not change host state. Shackles journals cleanup intent before creating the profile or applying ACL or BFS policy, releases resource policy when the final directly tracked process exits or a launch fails, and reapplies it for a later launch. A granted file, folder, or key that has since been deleted has nothing left to revoke and does not block cleanup. Closing the tab or app also terminates directly tracked processes and deletes the generated profile. Incomplete cleanup keeps a **CLEANUP NEEDED** tab with **Retry cleanup**; the next run also attempts journal recovery. Support checks and recovery start in the background when the workspace first opens.
 
 ### Brokered File System (experimental)
 
 BFS is intended to give an agent-style AppContainer access to selected existing host paths without rewriting each target's DACL. In BFS mode, Shackles adds the `AgenticAppContainer` capability checked by `bfs.sys` to the launched process token, then uses `bfscfg.exe` to associate path rules with the generated AppContainer profile. The capability makes the token eligible for brokering; the per-profile path rules grant the actual access. Neither step adds an ACE to the target.
 
-Shackles discovers BFS at runtime, resolves the OS-shipped `%SystemRoot%\System32\bfscfg.exe` by absolute path, reports whether `bfs.sys` is present, and never falls back silently to ACL mutation. Read/run rules are brokered read-only, read/write/delete rules are brokered read/write, directory rules include descendants, and policy is cleared by AppContainer profile name.
+Shackles discovers BFS at runtime, resolves the OS-shipped `%SystemRoot%\System32\bfscfg.exe` by absolute path, reports whether `bfs.sys` is present, and never falls back silently to ACL mutation. Read/run rules are brokered read-only, read/write/delete rules are brokered read/write, directory rules include descendants, and policy is cleared by AppContainer profile name. The one exception follows MXC: a rule for the root of the Windows system drive (normally `C:\`) is added without inheritance, so it does not extend to the rest of the drive.
 
 > [!WARNING]
 > BFS and `bfscfg.exe` are observable Windows components, but their policy contract is experimental and partially documented. Tool presence means only that Shackles can attempt the operation. [Microsoft MXC currently compiles its BFS tier out](https://github.com/microsoft/mxc/blob/main/docs/process-container/os-version-support.md) because `bfscfg.exe` can deadlock Windows 11 25H2. Shackles requires explicit confirmation, waits at most ten seconds for each tool invocation, journals uncertain policy, and retains the profile when clearing fails. A kernel-side stall can outlive that timeout; use a disposable test machine.
@@ -341,9 +379,9 @@ Network connectivity and `enterpriseAuthentication` are separate; SMB access sti
 
 ## Experimental process sandboxes workspace
 
-This launch-only workspace calls `Experimental_CreateProcessInSandbox` directly, with no MXC or AppContainer fallback. Shackles probes the exports and `Experimental_QuerySandboxSupport` at runtime, disabling **New sandbox** unless Windows advertises process creation.
+This launch-only workspace calls `Experimental_CreateProcessInSandbox` directly, with no MXC or AppContainer fallback. Shackles probes the exports and `Experimental_QuerySandboxSupport` at runtime, disabling **New sandbox** unless Windows advertises process creation. When the query export exists, its answer is final; if the query itself fails, support is reported as undetermined. Only builds without the query export fall back to a create call with no command line or policy, which enables launches only if Windows reaches argument validation (`ERROR_INVALID_PARAMETER`). Any other result keeps **New sandbox** disabled, and a process the fallback probe unexpectedly creates is terminated.
 
-The current policy covers optional AppContainer/LPAC identity, integrity, Win32k and UI limits, native filesystem rules, network/proxy capabilities, and environment handling. Native path rules do not change host ACLs. Each launch receives a separate OS-managed job whose handle the API does not expose.
+The current policy covers optional AppContainer/LPAC identity, integrity, Win32k and UI limits, native filesystem rules, network/proxy capabilities, and environment handling. Native path rules do not change host ACLs. Each directory can appear in a sandbox's policy only once. The optional read-only access to the target's directory and read/write access to an explicit working directory apply to that launch only; they are not added to the tab's policy and never override a policy rule for the same directory. Deny rules and proxy mode are rejected before launch when Windows does not advertise them (support bits `0x2` and `0x4`). If Windows rejects the clean environment block, the launch fails rather than silently inheriting Shackles' environment. Batch scripts (`.bat`, `.cmd`) are rejected; launch `cmd.exe /c` explicitly instead. Each launch receives a separate OS-managed job whose handle the API does not expose.
 
 > [!WARNING]
 > This API is experimental and build-dependent. The support query is authoritative; Shackles never writes feature overrides or fabricates support.
@@ -361,6 +399,8 @@ On Windows 11 25H2 build `26200.9106`, `processmodel.dll` exported both APIs but
 | `48433719` | `UxAccOptimization` | Disabled at image default |
 
 Forcing only the final gate in a disposable debugger process changed the mask from `0` to `1`, confirming the immediate cause without changing the host.
+
+Shackles reads these three gates (read-only) and lists their states in the workspace's support details. They are only the gates known so far: Windows can depend on others, so all three being enabled does not guarantee support.
 
 For research machines, the corresponding unsupported ViVeTool experiment is:
 
@@ -381,7 +421,7 @@ MXC should report `"tier": "base-container"`, and Shackles should show support b
 Shackles uses the documented Win32 Job Object APIs. The current workspace groups its configuration surface by intent rather than exposing an unsafe raw-structure editor:
 
 - hard limits for process count, user time, working set, committed memory, priority, scheduling, affinity, lifetime, and child-process behavior;
-- CPU rate modes: rate, hard cap, relative weight, and minimum/maximum rate;
+- CPU rate modes: rate, hard cap, relative weight, and minimum/maximum rate, entered as percentages with up to two decimal places because Windows stores them in hundredths of a percent;
 - outbound network bandwidth and DSCP policy where the operating system supports it;
 - USER and clipboard restrictions;
 - notification-only thresholds, kept visually separate from enforced limits;
@@ -395,7 +435,13 @@ Shackles queries the complete typed state before editing and refreshes it after 
 - completion-port association is internal owner plumbing, not an arbitrary handle editor;
 - disk I/O rate control uses separate APIs that Microsoft documents as unsupported on current Windows versions.
 
-Shackles lists jobs that it created or that you explicitly open by name. The documented Windows API does not enumerate every Job Object on the system, so the UI does not pretend that it does.
+Validation, unsupported-feature, and conflicting-edit rejections happen before Shackles writes anything, so they leave the job unchanged. A native failure partway through an apply can leave earlier information classes in effect; Shackles then refreshes the job and says so. If a refresh finds restriction changes made outside an unsaved draft, Shackles keeps the draft and warns you: **Revert** loads the current settings, and **Apply** replaces them with the draft.
+
+Shackles lists jobs that it created or that you explicitly open by name. The documented Windows API does not enumerate every Job Object on the system, so the UI does not pretend that it does. Job names are used exactly as typed: kernel object names are case-sensitive and keep surrounding spaces. `Local\Name` and `Name` refer to the same job, so opening or creating either one again selects the tab that is already open.
+
+**Launch** passes the argument text to the executable exactly as typed through `CreateProcess`; Shackles never invokes `cmd.exe` or PowerShell. Batch scripts (`.bat`, `.cmd`) are rejected because `CreateProcess` runs them through `cmd.exe`, whose quoting rules differ from normal argument parsing, so argument text could be reinterpreted as commands.
+
+The running-process picker reads each process's image path and creation time from the same process handle. If a PID now belongs to a process that started after the list was read, the picker shows it as not assignable and asks you to refresh, instead of pairing the new process with the earlier process's details. It hides other Shackles instances only when their full executable path matches this one; when Shackles runs under the `dotnet` host, only the current process is hidden.
 
 The current app is intentionally session-scoped: it owns job handles while it is running and does not install a service. A named Job Object is a kernel object, not a durable policy file; it disappears after its last handle closes and its member processes exit, and it never survives a reboot. A future keeper/broker process would be the right extension for persistent ownership or on-demand elevated assignment.
 
@@ -408,12 +454,12 @@ This table covers every information class currently listed by Microsoft for `Set
 | `2` — `JobObjectBasicLimitInformation` | **Covered by class 9.** Every class-2 limit is exposed through the extended-limit editor. |
 | `4` — `JobObjectBasicUIRestrictions` | **Query and edit.** Includes all flags in the current Windows SDK, including IME and injection restrictions. |
 | `5` — `JobObjectSecurityLimitInformation` | **Unsupported.** Windows 10 and later do not support this job-wide class; security limits must be applied to processes individually. Shackles does not emulate them. |
-| `6` — `JobObjectEndOfJobTimeInformation` | **Query and edit.** Posting a notification is allowed only while this `JobObject` instance owns a live completion port. |
+| `6` — `JobObjectEndOfJobTimeInformation` | **Query and edit.** Posting a notification is allowed only while this `JobObject` instance owns a live completion port. Shackles orders the class-6 and class-9 writes so that no intermediate state terminates members under a time limit that neither the old nor the requested settings would enforce. |
 | `7` — `JobObjectAssociateCompletionPortInformation` | **Owned internally.** This is notification-lifecycle plumbing, not a user-editable restriction or raw handle field. |
 | `9` — `JobObjectExtendedLimitInformation` | **Query and edit.** Process/job time, working set, process count, affinity, priority, scheduling, process/job memory, breakaway, unhandled-exception, kill-on-close, and subset-affinity controls. |
 | `11` — `JobObjectGroupInformation` | **Covered by class 14.** The older group-ID-only representation is a subset of the group-and-affinity representation. |
 | `12` — `JobObjectNotificationLimitInformation` | **Covered by class 33.** The v1 notification structure is a subset of v2. |
-| `14` — `JobObjectGroupInformationEx` | **Query and edit.** Processor group and affinity-mask pairs are preserved together. |
+| `14` — `JobObjectGroupInformationEx` | **Query and edit.** Processor group and affinity-mask pairs are preserved together. Windows stores class-14 group affinities and the class-9 affinity mask as one setting, so an apply that changes the affinity mask leaves the groups Windows derives from it, and an apply that changes both is rejected before any write. Group numbers that do not exist on this system are rejected in the editor. |
 | `15` — `JobObjectCpuRateControlInformation` | **Query and edit.** Disabled, rate, hard-cap, weight, and minimum/maximum modes, plus the notification flag. |
 | `32` — `JobObjectNetRateControlInformation` | **Query and edit.** Outbound maximum bandwidth and DSCP tagging. |
 | `33` — `JobObjectNotificationLimitInformation2` | **Query and edit.** Soft time, memory, and I/O-byte thresholds plus CPU, I/O, and network rate tolerances. |
@@ -425,7 +471,7 @@ Class 33 has one subtle time behavior: `PerJobUserTimeLimit` is relative to the 
 
 ## Completion-port lifecycle
 
-A genuinely new job gets a private I/O completion port automatically. Shackles owns and consumes that port, queries class 34 to acknowledge/rearm soft-limit messages, and detaches the port when the owning handle or app closes. A job opened by name remains in sampled-query mode because Windows does not provide a safe way to discover and adopt another application's port; the GUI does not replace it. Library callers may explicitly call `EnableNotificationDelivery`, but an opened job gains live delivery only if Windows accepts the new association.
+A genuinely new job gets a private I/O completion port automatically. Shackles owns and consumes that port, queries class 34 to acknowledge/rearm soft-limit messages, and detaches the port when the owning handle or app closes. A job opened by name remains in sampled-query mode because Windows does not provide a safe way to discover and adopt another application's port; the GUI does not replace it. Library callers may explicitly call `EnableNotificationDelivery`, but an opened job gains live delivery only if Windows accepts the new association, and only through a handle with `JOB_OBJECT_QUERY` access, because rearming soft-limit messages requires the class-34 query. The live-port badge is re-read on every refresh, so a port whose delivery loop has stopped is reported as sampled-only and `PostNotification` can no longer be newly selected.
 
 Completion messages are a live convenience view, not an event ledger. Windows guarantees class-33 notification-limit messages, but other job messages are best effort, and associating a port with an already-active job can miss earlier process transitions. Refreshing the snapshot remains the authoritative way to inspect current membership and counters. Snapshot fields are gathered through several native queries and are therefore a close-in-time view rather than one atomic kernel transaction.
 
@@ -435,7 +481,7 @@ Completion messages are a live convenience view, not an event ledger. Windows gu
 ## Important Windows behavior
 
 - Assignment can fail because of process access rights, session boundaries, protected processes, existing incompatible job membership, UI restrictions, or nested-job rules.
-- Adding several existing processes is not transactional: an earlier assignment cannot be undone if a later one fails.
+- Adding several existing processes is not transactional. Shackles validates every PID in the batch before assigning any of them, but an earlier assignment cannot be undone if Windows rejects a later one.
 - A parent job may impose a stricter effective limit than the values configured on the selected job. Shackles labels its view accordingly.
 - UI restrictions are not a security sandbox. They do not restrict filesystem, registry, token, or code-execution access.
 - Network rate control applies to outgoing traffic and can be owned by only one job in a nested hierarchy.
@@ -471,4 +517,4 @@ If a GUI is not important, [Process Governor](https://github.com/lowleveldesign/
 
 ## Security notes
 
-Shackles requests the minimum job, process, token, ACL, and policy rights needed for each operation, owns native resources with safe handles, validates input, and rechecks process identity before assignment to reduce PID-reuse mistakes. AppContainer ACL mutations and BFS cleanup intent are journaled before application; ACL cleanup removes only entries whose SID and access match the tracked grant. Experimental feature state is queried, never written. WESP client connection requires high integrity, but WESP Blocking does not grant access or rewrite target file or registry permissions; its rules and process context are client-session scoped. WFP policy changes also require high integrity; Shackles uses block-only filters in a dynamic session and explicitly removes them on normal close. Shackles contains no credentials, cryptographic material, or certificate data.
+Shackles requests the minimum job, process, token, ACL, and policy rights needed for each operation, owns native resources with safe handles, validates input, and rechecks process identity before assignment to reduce PID-reuse mistakes. Launchers pass argument text to `CreateProcess` without invoking a shell and reject `.bat` and `.cmd` scripts, which Windows would run through `cmd.exe` with different quoting rules. AppContainer profile creation, ACL mutations, and BFS cleanup intent are journaled before they happen; ACL cleanup removes every explicit entry for the sandbox's unique SID from each tracked file, folder, or registry key, and Windows then removes the copies those entries passed to subfolders and subkeys. Shackles refuses to grant access to an object that has no ACL (a NULL DACL). Experimental feature state is queried, never written. WESP client connection requires high integrity, but WESP Blocking does not grant access or rewrite target file or registry permissions; it launches roots with the signed-in user's standard token unless **Launch elevated** is selected, and its rules and process context are client-session scoped, so an elevated root that ends Shackles also removes them. WFP policy changes require an elevated (administrator) process; Shackles uses block-only filters in a dynamic session and explicitly removes them on normal close. Shackles contains no credentials, cryptographic material, or certificate data.

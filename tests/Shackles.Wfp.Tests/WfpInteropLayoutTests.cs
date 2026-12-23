@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Shackles.Wfp.Interop;
 
@@ -59,6 +60,24 @@ public sealed class WfpInteropLayoutTests
             Assert.AreEqual(4, Marshal.OffsetOf<NativeValue>("Value").ToInt32());
             Assert.AreEqual(84, Marshal.OffsetOf<NativeFilter>("Conditions").ToInt32());
             Assert.AreEqual(128, Marshal.OffsetOf<NativeFilter>("Reserved").ToInt32());
+        }
+    }
+
+    [TestMethod]
+    public void NativeImportsAreSourceGeneratedAndSearchOnlySystem32()
+    {
+        Assert.AreEqual(
+            DllImportSearchPath.System32,
+            typeof(NativeMethods).Assembly.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>()?.Paths);
+
+        var declaredImports = typeof(NativeMethods)
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+            .Where(method => !method.Name.Contains('<'))
+            .ToArray();
+        Assert.IsNotEmpty(declaredImports);
+        foreach (var method in declaredImports)
+        {
+            Assert.IsTrue(method.IsDefined(typeof(LibraryImportAttribute)), method.Name);
         }
     }
 }

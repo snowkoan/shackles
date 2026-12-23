@@ -24,7 +24,7 @@ internal sealed class TrackedWespProcess : IDisposable
         int processId,
         long creationTimeFileTimeUtc,
         WespProcessOrigin origin)
-        : this(new NativeProcessHandle(process), processId, creationTimeFileTimeUtc, origin)
+        : this(new WespNativeProcessHandle(process), processId, creationTimeFileTimeUtc, origin)
     {
     }
 
@@ -110,19 +110,22 @@ internal sealed class TrackedWespProcess : IDisposable
         _process?.Dispose();
         _process = null;
     }
+}
 
-    private sealed class NativeProcessHandle(SafeProcessHandle process) : IWespTrackedProcessHandle
+internal sealed class WespNativeProcessHandle(SafeProcessHandle process) : IWespTrackedProcessHandle
+{
+    private const uint WaitFailed = uint.MaxValue;
+
+    public bool IsUsable => !process.IsClosed && !process.IsInvalid;
+
+    public WespProcessWaitResult Wait(uint milliseconds)
     {
-        public bool IsUsable => !process.IsClosed && !process.IsInvalid;
-        public WespProcessWaitResult Wait(uint milliseconds)
-        {
-            var result = NativeMethods.WaitForSingleObject(process, milliseconds);
-            return new(result, result == WaitFailed ? Marshal.GetLastPInvokeError() : 0);
-        }
-
-        public int? RequestTermination() => NativeMethods.TerminateProcess(process, 1)
-            ? null : Marshal.GetLastPInvokeError();
-
-        public void Dispose() => process.Dispose();
+        var result = NativeMethods.WaitForSingleObject(process, milliseconds);
+        return new(result, result == WaitFailed ? Marshal.GetLastPInvokeError() : 0);
     }
+
+    public int? RequestTermination() => NativeMethods.TerminateProcess(process, 1)
+        ? null : Marshal.GetLastPInvokeError();
+
+    public void Dispose() => process.Dispose();
 }

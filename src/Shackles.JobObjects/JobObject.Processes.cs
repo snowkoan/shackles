@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -30,7 +31,8 @@ public sealed partial class JobObject
         EnsureWindows();
         try
         {
-            return new ProcessIdentityCaptureResult(processId, CaptureProcessIdentityCore(processId), null);
+            var (identity, imagePath) = CaptureProcessIdentityCore(processId, readImagePath: true);
+            return new ProcessIdentityCaptureResult(processId, identity, null) { ImagePath = imagePath };
         }
         catch (JobObjectException exception)
         {
@@ -42,10 +44,12 @@ public sealed partial class JobObject
     {
         ValidateProcessId(processId);
         ThrowIfDisposed();
-        return CaptureProcessIdentityCore(processId);
+        return CaptureProcessIdentityCore(processId, readImagePath: false).Identity;
     }
 
-    private static ProcessIdentity CaptureProcessIdentityCore(int processId)
+    private static (ProcessIdentity Identity, string? ImagePath) CaptureProcessIdentityCore(
+        int processId,
+        bool readImagePath)
     {
         var rawProcess = NativeMethods.OpenProcess(
             ProcessIdentityQueryAccess,
@@ -58,9 +62,41 @@ public sealed partial class JobObject
             throw CreateOpenProcessException(processId, ProcessIdentityQueryAccess, error);
         }
 
-        return new ProcessIdentity(
+        var identity = new ProcessIdentity(
             processId,
             GetCreationTime(process, processId, DescribeProcessAccess(ProcessIdentityQueryAccess)));
+        return (identity, readImagePath ? TryGetImagePath(process) : null);
+    }
+
+    private static unsafe string? TryGetImagePath(SafeProcessHandle process)
+    {
+        // Win32 paths can exceed MAX_PATH, up to the 32,767-character UNICODE_STRING limit.
+        foreach (var capacity in (ReadOnlySpan<int>)[1_024, 32_768])
+        {
+            var buffer = ArrayPool<char>.Shared.Rent(capacity);
+            try
+            {
+                var size = checked((uint)buffer.Length);
+                fixed (char* pointer = buffer)
+                {
+                    if (NativeMethods.QueryFullProcessImageName(process, flags: 0, pointer, ref size) != 0)
+                    {
+                        return new string(buffer, 0, checked((int)size));
+                    }
+                }
+
+                if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
+                {
+                    return null;
+                }
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -82,12 +118,7 @@ public sealed partial class JobObject
 
     public ProcessAssignmentResult AssignProcess(ProcessIdentity identity)
     {
-        ValidateProcessId(identity.ProcessId);
-        if (identity.CreationTimeFileTimeUtc <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(identity), identity, "The expected process creation time must be positive.");
-        }
-
+        ValidateProcessIdentity(identity);
         ThrowIfDisposed();
 
         // AssignProcessToJobObject documents exactly SET_QUOTA and TERMINATE. QUERY_LIMITED is added
@@ -141,16 +172,32 @@ public sealed partial class JobObject
         return new ProcessAssignmentResult(identity.ProcessId, identity.CreationTimeFileTimeUtc, true, null);
     }
 
+    /// <summary>Validates the whole batch before the first assignment, which cannot be undone.</summary>
     public IReadOnlyList<ProcessAssignmentResult> AssignProcesses(IEnumerable<int> processIds)
     {
         ArgumentNullException.ThrowIfNull(processIds);
-        return processIds.Select(AssignProcess).ToArray();
+        var batch = processIds.ToArray();
+        foreach (var processId in batch)
+        {
+            ValidateProcessId(processId);
+        }
+
+        ThrowIfDisposed();
+        return Array.ConvertAll(batch, AssignProcess);
     }
 
+    /// <summary>Validates the whole batch before the first assignment, which cannot be undone.</summary>
     public IReadOnlyList<ProcessAssignmentResult> AssignProcesses(IEnumerable<ProcessIdentity> processes)
     {
         ArgumentNullException.ThrowIfNull(processes);
-        return processes.Select(AssignProcess).ToArray();
+        var batch = processes.ToArray();
+        foreach (var identity in batch)
+        {
+            ValidateProcessIdentity(identity);
+        }
+
+        ThrowIfDisposed();
+        return Array.ConvertAll(batch, AssignProcess);
     }
 
     /// <summary>Creates a process suspended, assigns it to this job, and only then resumes its primary thread.</summary>
@@ -170,6 +217,11 @@ public sealed partial class JobObject
         }
 
         var executablePath = Path.GetFullPath(options.FileName);
+        if (WindowsCommandLine.IsBatchScript(executablePath))
+        {
+            throw new ArgumentException(WindowsCommandLine.BatchScriptRejectedMessage, nameof(options));
+        }
+
         if (!File.Exists(executablePath))
         {
             throw new FileNotFoundException("The executable was not found.", executablePath);
@@ -195,7 +247,7 @@ public sealed partial class JobObject
             }
         }
 
-        var commandLine = WindowsCommandLine.Build(executablePath, options.Arguments);
+        var commandLine = WindowsCommandLine.Build(executablePath, options);
         var mutableCommandLine = string.Concat(commandLine, '\0').ToCharArray();
         var flags = ProcessCreationFlags.Suspended;
         flags |= options.CreateNoWindow ? ProcessCreationFlags.CreateNoWindow : 0;
@@ -539,6 +591,15 @@ public sealed partial class JobObject
         if (processId <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(processId), processId, "A process ID must be positive.");
+        }
+    }
+
+    private static void ValidateProcessIdentity(ProcessIdentity identity)
+    {
+        ValidateProcessId(identity.ProcessId);
+        if (identity.CreationTimeFileTimeUtc <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(identity), identity, "The expected process creation time must be positive.");
         }
     }
 }

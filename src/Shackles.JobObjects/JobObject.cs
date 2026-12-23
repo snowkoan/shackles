@@ -123,24 +123,42 @@ public sealed partial class JobObject : IDisposable
 
         lock (_mutationGate)
         {
-            PrevalidateRestrictionsForApply(restrictions);
+            var applyProcessorGroups = PrevalidateRestrictionsForApply(restrictions);
 
-            // End action must precede a hard per-job time limit. Otherwise a limit that is already
-            // exceeded could execute the job's old action before the requested action is installed.
-            SetEndOfJobAction(restrictions.EndOfJobAction);
-            SetExtendedLimits(restrictions.ExtendedLimits);
+            // No intermediate state may terminate members where neither the old nor the requested
+            // configuration would. PostNotification must be installed before a new hard per-job time
+            // limit, but a limit must be relaxed before the action switches back to termination.
+            if (AppliesEndOfJobActionBeforeExtendedLimits(restrictions.EndOfJobAction))
+            {
+                SetEndOfJobAction(restrictions.EndOfJobAction);
+                SetExtendedLimits(restrictions.ExtendedLimits);
+            }
+            else
+            {
+                SetExtendedLimits(restrictions.ExtendedLimits);
+                SetEndOfJobAction(restrictions.EndOfJobAction);
+            }
+
             SetUiRestrictions(restrictions.UiRestrictions);
             SetCpuRateControl(restrictions.CpuRateControl);
             SetNetworkRateControl(restrictions.NetworkRateControl);
             SetNotificationLimits(restrictions.NotificationLimits);
-            if (restrictions.ProcessorGroups.Count > 0)
+            if (applyProcessorGroups)
             {
                 SetProcessorGroups(restrictions.ProcessorGroups);
             }
         }
     }
 
-    private void PrevalidateRestrictionsForApply(JobRestrictions restrictions)
+    internal static bool AppliesEndOfJobActionBeforeExtendedLimits(JobEndOfJobAction requested) =>
+        requested == JobEndOfJobAction.PostNotification;
+
+    /// <summary>
+    /// Validates the whole request before the first native write. Returns whether class 14 should be
+    /// written: Windows stores class-9 affinity and class-14 group affinity as one piece of state, so
+    /// writing the caller's group snapshot after a class-9 affinity change would silently revert it.
+    /// </summary>
+    private bool PrevalidateRestrictionsForApply(JobRestrictions restrictions)
     {
         Validate(restrictions.ExtendedLimits);
         ValidateUiRestrictions(restrictions.UiRestrictions);
@@ -165,6 +183,22 @@ public sealed partial class JobObject : IDisposable
         {
             EnsureEndOfJobActionCanChange(restrictions.EndOfJobAction);
         }
+
+        if (restrictions.ProcessorGroups.Count == 0)
+        {
+            return false;
+        }
+
+        var affinityChanges = GetExtendedLimits().ProcessorAffinityMask != restrictions.ExtendedLimits.ProcessorAffinityMask;
+        if (affinityChanges && !ProcessorGroupsEqual(GetProcessorGroups(), restrictions.ProcessorGroups))
+        {
+            throw new ArgumentException(
+                "The job affinity mask and the processor-group affinities both differ from the job's current state. " +
+                "Windows stores them as one setting, so change only one of them per apply.",
+                nameof(restrictions));
+        }
+
+        return !affinityChanges;
     }
 
     /// <summary>

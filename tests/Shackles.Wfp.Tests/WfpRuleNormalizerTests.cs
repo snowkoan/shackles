@@ -91,6 +91,99 @@ public sealed class WfpRuleNormalizerTests
     }
 
     [TestMethod]
+    [DataRow("172.16")]
+    [DataRow("172.16/12")]
+    [DataRow("10")]
+    [DataRow("10/8")]
+    [DataRow("192.168.1")]
+    [DataRow("192.168.1/24")]
+    [DataRow("010.0.0.1")]
+    [DataRow("10.0.0.01")]
+    [DataRow("0x7f.1")]
+    [DataRow("0x7f.0.0.1")]
+    [DataRow("4294967295")]
+    [DataRow("192.0.2.256")]
+    [DataRow("192.0.2.1.5")]
+    [DataRow("192..2.1")]
+    [DataRow("192.0.2.")]
+    [DataRow("192.0.2.1 /24")]
+    [DataRow("192.0.\u0662.1")]
+    public void ParseNetworkRejectsIpv4ThatIsNotFourDecimalOctets(string network)
+    {
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.ParseNetwork(network, "remote"));
+
+        StringAssert.Contains(exception.Message, "four decimal octets");
+    }
+
+    [TestMethod]
+    [DataRow("[2001:db8::1]:443")]
+    [DataRow("[2001:db8::1]")]
+    [DataRow("[2001:db8::]/32")]
+    [DataRow("2001:db8::1 /64")]
+    [DataRow("::ffff:10.1")]
+    [DataRow("2001:db8::010.0.0.1")]
+    [DataRow("2001:db8::1.2.3.4:5")]
+    public void ParseNetworkRejectsIpv6WithBracketsPortsOrNonDecimalEmbeddedIpv4(string network)
+    {
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.ParseNetwork(network, "remote"));
+
+        StringAssert.Contains(exception.Message, "is not a valid remote IPv4 or IPv6 network");
+    }
+
+    [TestMethod]
+    [DataRow("2001:db8::192.0.2.1", "2001:db8::c000:201/128")]
+    [DataRow("2001:DB8::/32", "2001:db8::/32")]
+    public void ParseNetworkAcceptsPlainIpv6Notation(string network, string expectedCanonicalText)
+    {
+        var parsed = WfpRuleNormalizer.ParseNetwork(network, "remote");
+
+        Assert.IsNotNull(parsed);
+        Assert.AreEqual(expectedCanonicalText, parsed.CanonicalText);
+    }
+
+    [TestMethod]
+    [DataRow("192.0.2.0/+24")]
+    [DataRow("192.0.2.0/ 24")]
+    [DataRow("192.0.2.0/-0")]
+    [DataRow("192.0.2.0/0x18")]
+    [DataRow("192.0.2.0/2\u0664")]
+    [DataRow("2001:db8::/+32")]
+    [DataRow("2001:db8::/ 32")]
+    public void ParseNetworkRejectsPrefixLengthThatIsNotPlainDigits(string network)
+    {
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.ParseNetwork(network, "remote"));
+
+        StringAssert.Contains(exception.Message, "prefix length");
+    }
+
+    [TestMethod]
+    public void ParseNetworkRejectsPrefixLengthWithTrailingNul()
+    {
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.ParseNetwork("192.0.2.0/24\0", "remote"));
+
+        StringAssert.Contains(exception.Message, "prefix length");
+    }
+
+    [TestMethod]
+    [DataRow("0.0.0.0", "0.0.0.0/32")]
+    [DataRow("0.0.0.0/0", "0.0.0.0/0")]
+    [DataRow("10.1.2.3/8", "10.0.0.0/8")]
+    [DataRow("172.16.0.0/12", "172.16.0.0/12")]
+    [DataRow("255.255.255.255", "255.255.255.255/32")]
+    public void ParseNetworkAcceptsFourOctetDecimalIpv4(string network, string expectedCanonicalText)
+    {
+        var parsed = WfpRuleNormalizer.ParseNetwork(network, "remote");
+
+        Assert.IsNotNull(parsed);
+        Assert.AreEqual(AddressFamily.InterNetwork, parsed.AddressFamily);
+        Assert.AreEqual(expectedCanonicalText, parsed.CanonicalText);
+    }
+
+    [TestMethod]
     public void NormalizeRejectsMixedNetworkFamilies()
     {
         var exception = Assert.ThrowsExactly<ArgumentException>(() =>
@@ -215,6 +308,30 @@ public sealed class WfpRuleNormalizerTests
         Assert.AreEqual(protocol, normalized.Protocol);
         Assert.AreEqual((ushort)53, normalized.LocalPort);
         Assert.AreEqual((ushort)5353, normalized.RemotePort);
+    }
+
+    [TestMethod]
+    [DataRow((int)WfpTransportProtocol.Tcp)]
+    [DataRow((int)WfpTransportProtocol.Udp)]
+    public void NormalizeRejectsPortZero(int protocolValue)
+    {
+        var protocol = (WfpTransportProtocol)protocolValue;
+
+        var local = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.Normalize(CreateOptions() with
+            {
+                Protocol = protocol,
+                LocalPort = 0
+            }, requireExistingExecutable: false));
+        var remote = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.Normalize(CreateOptions() with
+            {
+                Protocol = protocol,
+                RemotePort = 0
+            }, requireExistingExecutable: false));
+
+        StringAssert.Contains(local.Message, "1 through 65535");
+        StringAssert.Contains(remote.Message, "1 through 65535");
     }
 
     [TestMethod]

@@ -24,6 +24,8 @@ internal sealed class AppContainerSandboxCard : ObservableObject
 
     internal AppContainerSnapshot? Snapshot => _snapshot;
 
+    internal AppContainerSandboxChangedEventArgs? ReportedResourcePolicyCleanup { get; set; }
+
     public string DisplayName
     {
         get
@@ -141,6 +143,13 @@ internal sealed class AppContainerSandboxDraft
 
     internal bool RemovableStorage { get; set; }
 
+    internal string CustomCapabilities { get; set; } = string.Empty;
+
+    internal IReadOnlyList<string> CustomCapabilityNames => CustomCapabilities
+        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     internal ObservableCollection<AppContainerFileGrantDraft> FileGrants { get; } = [];
 
     internal ObservableCollection<AppContainerRegistryGrantDraft> RegistryGrants { get; } = [];
@@ -176,13 +185,16 @@ internal sealed class AppContainerSandboxDraft
         VideosLibrary = false;
         MusicLibrary = false;
         RemovableStorage = false;
+        CustomCapabilities = string.Empty;
         FileGrants.Clear();
         RegistryGrants.Clear();
     }
 }
 
-internal sealed class AppContainerFileGrantDraft
+internal sealed class AppContainerFileGrantDraft : ObservableObject
 {
+    private int _accessIndex;
+
     internal AppContainerFileGrantDraft(
         string path,
         bool isDirectory,
@@ -190,7 +202,7 @@ internal sealed class AppContainerFileGrantDraft
     {
         Path = path;
         IsDirectory = isDirectory;
-        AccessIndex = accessIndex;
+        _accessIndex = accessIndex;
     }
 
     public string Path { get; }
@@ -199,7 +211,11 @@ internal sealed class AppContainerFileGrantDraft
 
     public string KindText => IsDirectory ? "Folder" : "File";
 
-    public int AccessIndex { get; set; }
+    public int AccessIndex
+    {
+        get => _accessIndex;
+        set => SetProperty(ref _accessIndex, value);
+    }
 }
 
 internal sealed class AppContainerRegistryGrantDraft : ObservableObject
@@ -222,13 +238,25 @@ internal sealed class AppContainerRegistryGrantDraft : ObservableObject
     public int AccessIndex
     {
         get => _accessIndex;
-        set => SetProperty(ref _accessIndex, value, nameof(Summary));
+        set
+        {
+            if (SetProperty(ref _accessIndex, value))
+            {
+                OnPropertyChanged(nameof(Summary));
+            }
+        }
     }
 
     public int ViewIndex
     {
         get => _viewIndex;
-        set => SetProperty(ref _viewIndex, value, nameof(Summary));
+        set
+        {
+            if (SetProperty(ref _viewIndex, value))
+            {
+                OnPropertyChanged(nameof(Summary));
+            }
+        }
     }
 
     public string Summary =>

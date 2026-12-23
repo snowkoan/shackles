@@ -44,7 +44,12 @@
                                 <Setter Property="Text" Value="Displayed job state may be outdated. Refresh to verify it." />
                                 <Setter Property="Visibility" Value="Collapsed" />
                                 <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasOutsideRestrictionChanges}" Value="True">
+                                        <Setter Property="Text" Value="Windows reports restriction changes made outside your unsaved draft. Select Revert to load them, or Apply to replace them with your draft." />
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
                                     <DataTrigger Binding="{Binding IsSnapshotStale}" Value="True">
+                                        <Setter Property="Text" Value="Displayed job state may be outdated. Refresh to verify it." />
                                         <Setter Property="Visibility" Value="Visible" />
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding HasSnapshot}" Value="False">
@@ -74,28 +79,27 @@
         <TabControl x:Name="SettingsTabs" Grid.Row="1"
                     MinHeight="200"
                     BorderThickness="0"
-                    IsEnabled="{Binding CanEditDraft}"
                     AutomationProperties.Name="Job settings">
             <TabItem Header="Overview">
                 <views:OverviewView />
             </TabItem>
             <TabItem Header="Hard limits">
-                <views:HardLimitsView />
+                <views:HardLimitsView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
             <TabItem Header="CPU">
-                <views:CpuView />
+                <views:CpuView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
             <TabItem Header="Network rate">
-                <views:NetworkView />
+                <views:NetworkView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
             <TabItem Header="UI">
-                <views:UiRestrictionsView />
+                <views:UiRestrictionsView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
             <TabItem Header="Notifications">
-                <views:NotificationsView />
+                <views:NotificationsView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
             <TabItem Header="Groups &amp; end">
-                <views:AdvancedView />
+                <views:AdvancedView IsEnabled="{Binding CanEditDraft}" />
             </TabItem>
         </TabControl>
 
@@ -119,12 +123,26 @@
                                AutomationProperties.Name="Restriction validation error"
                                Visibility="{Binding Editor.HasValidationMessage, Converter={StaticResource BooleanToVisibilityConverter}}"
                                AutomationProperties.LiveSetting="Assertive" />
-                    <TextBox Text="{Binding LastOperationMessage, Mode=OneWay}"
+                    <TextBox x:Name="OperationMessageText"
+                             Text="{Binding LastOperationMessage, Mode=OneWay}"
                              IsReadOnly="True" TextWrapping="Wrap" MaxHeight="120"
                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                              Background="Transparent" BorderThickness="0" Padding="0" MinHeight="0"
-                             Foreground="{DynamicResource MutedTextBrush}"
-                             AutomationProperties.Name="Job operation result" />
+                             AutomationProperties.Name="Job operation result">
+                        <TextBox.Style>
+                            <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                                <Setter Property="Foreground" Value="{DynamicResource MutedTextBrush}" />
+                                <Setter Property="AutomationProperties.LiveSetting" Value="Polite" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding LastOperationFailed}" Value="True">
+                                        <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.HotTrackBrushKey}}" />
+                                        <Setter Property="FontWeight" Value="SemiBold" />
+                                        <Setter Property="AutomationProperties.LiveSetting" Value="Assertive" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBox.Style>
+                    </TextBox>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button MinWidth="90"

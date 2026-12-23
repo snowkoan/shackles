@@ -2,6 +2,12 @@ namespace Shackles.ExperimentalSandboxes.Internal;
 
 internal static class SandboxPolicyNormalizer
 {
+    private static readonly ExperimentalSandboxUiRestrictions KnownUiRestrictions =
+        Enum.GetValues<ExperimentalSandboxUiRestrictions>()
+            .Aggregate(
+                ExperimentalSandboxUiRestrictions.None,
+                (all, restriction) => all | restriction);
+
     internal static ExperimentalSandboxOptions Normalize(
         ExperimentalSandboxOptions options)
     {
@@ -19,6 +25,28 @@ internal static class SandboxPolicyNormalizer
             throw new ArgumentException(
                 "The sandbox name must be 128 characters or fewer and cannot " +
                 "contain a null character.",
+                nameof(options));
+        }
+
+        if (!Enum.IsDefined(options.IntegrityLevel))
+        {
+            throw new ArgumentException(
+                $"Integrity level {(int)options.IntegrityLevel} is not a defined value.",
+                nameof(options));
+        }
+
+        if (!Enum.IsDefined(options.NetworkMode))
+        {
+            throw new ArgumentException(
+                $"Network mode {(int)options.NetworkMode} is not a defined value.",
+                nameof(options));
+        }
+
+        var unknownUiRestrictions = options.UiRestrictions & ~KnownUiRestrictions;
+        if (unknownUiRestrictions != ExperimentalSandboxUiRestrictions.None)
+        {
+            throw new ArgumentException(
+                $"UI restriction bits 0x{(ulong)unknownUiRestrictions:X} are not defined.",
                 nameof(options));
         }
 
@@ -42,10 +70,19 @@ internal static class SandboxPolicyNormalizer
 
         var rules = options.FileSystemRules
             .Select(NormalizeRule)
+            .ToArray();
+        var duplicate = rules
             .GroupBy(rule => rule.Path, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group
-                .OrderByDescending(rule => RestrictionRank(rule.Access))
-                .First())
+            .FirstOrDefault(group => group.Count() > 1);
+        if (duplicate is not null)
+        {
+            throw new ArgumentException(
+                $"The filesystem policy lists '{duplicate.Key}' more than once. " +
+                "Keep one rule per directory.",
+                nameof(options));
+        }
+
+        rules = rules
             .OrderBy(rule => rule.Path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
@@ -94,6 +131,33 @@ internal static class SandboxPolicyNormalizer
         };
     }
 
+    // The policy must already be normalized. A user rule for the same directory always
+    // wins over an automatic grant, so a user Deny is never weakened by a launch.
+    internal static ExperimentalSandboxOptions AddAutomaticRules(
+        ExperimentalSandboxOptions policy,
+        IEnumerable<ExperimentalSandboxFileRule> automaticRules)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(automaticRules);
+        var userPaths = policy.FileSystemRules
+            .Select(rule => rule.Path)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var automatic = automaticRules
+            .Select(NormalizeRule)
+            .Where(rule => !userPaths.Contains(rule.Path))
+            .GroupBy(rule => rule.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group
+                .OrderByDescending(rule => RestrictionRank(rule.Access))
+                .First());
+        return policy with
+        {
+            FileSystemRules = policy.FileSystemRules
+                .Concat(automatic)
+                .OrderBy(rule => rule.Path, StringComparer.OrdinalIgnoreCase)
+                .ToArray()
+        };
+    }
+
     internal static ExperimentalSandboxFileRule NormalizeRule(
         ExperimentalSandboxFileRule rule)
     {
@@ -102,6 +166,14 @@ internal static class SandboxPolicyNormalizer
         {
             throw new ArgumentException(
                 "Every filesystem rule requires a valid directory path.",
+                nameof(rule));
+        }
+
+        if (!Enum.IsDefined(rule.Access))
+        {
+            throw new ArgumentException(
+                $"Filesystem access {(int)rule.Access} for '{rule.Path}' is not a " +
+                "defined value.",
                 nameof(rule));
         }
 

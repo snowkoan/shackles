@@ -49,11 +49,8 @@ internal static class CapabilitySidResolver
                 $"Windows could not resolve capability '{capabilityName}'.");
         }
 
-        var result = new List<byte[]>();
         try
         {
-            FreeSidArray(groupSids, groupSidCount, output: null);
-            groupSids = 0;
             if (capabilitySidCount == 0)
             {
                 throw new AppContainerException(
@@ -61,25 +58,36 @@ internal static class CapabilitySidResolver
                     $"Windows returned no capability SID for '{capabilityName}'.");
             }
 
-            FreeSidArray(capabilitySids, capabilitySidCount, result);
-            capabilitySids = 0;
-            return result;
+            return CopySidArray(capabilitySids, capabilitySidCount);
         }
         finally
         {
-            if (groupSids != 0)
-            {
-                FreeSidArray(groupSids, groupSidCount, output: null);
-            }
-
-            if (capabilitySids != 0)
-            {
-                FreeSidArray(capabilitySids, capabilitySidCount, output: null);
-            }
+            FreeSidArray(groupSids, groupSidCount);
+            FreeSidArray(capabilitySids, capabilitySidCount);
         }
     }
 
-    private static void FreeSidArray(nint array, uint count, List<byte[]>? output)
+    private static List<byte[]> CopySidArray(nint array, uint count)
+    {
+        var result = new List<byte[]>();
+        for (var index = 0u; index < count; index++)
+        {
+            var sidPointer = ReadSidPointer(array, index);
+            if (sidPointer == 0)
+            {
+                continue;
+            }
+
+            var sid = new SecurityIdentifier(sidPointer);
+            var sidBytes = new byte[sid.BinaryLength];
+            sid.GetBinaryForm(sidBytes, 0);
+            result.Add(sidBytes);
+        }
+
+        return result;
+    }
+
+    private static void FreeSidArray(nint array, uint count)
     {
         if (array == 0)
         {
@@ -88,23 +96,8 @@ internal static class CapabilitySidResolver
 
         for (var index = 0u; index < count; index++)
         {
-            var sidPointer = Marshal.ReadIntPtr(array, checked((int)(index * (uint)nint.Size)));
-            if (sidPointer == 0)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (output is not null)
-                {
-                    var sid = new SecurityIdentifier(sidPointer);
-                    var sidBytes = new byte[sid.BinaryLength];
-                    sid.GetBinaryForm(sidBytes, 0);
-                    output.Add(sidBytes);
-                }
-            }
-            finally
+            var sidPointer = ReadSidPointer(array, index);
+            if (sidPointer != 0)
             {
                 _ = NativeMethods.LocalFree(sidPointer);
             }
@@ -112,4 +105,7 @@ internal static class CapabilitySidResolver
 
         _ = NativeMethods.LocalFree(array);
     }
+
+    private static nint ReadSidPointer(nint array, uint index) =>
+        Marshal.ReadIntPtr(array, checked((int)(index * (uint)nint.Size)));
 }
