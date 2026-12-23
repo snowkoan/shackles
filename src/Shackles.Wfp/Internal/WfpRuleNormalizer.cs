@@ -205,8 +205,7 @@ internal static class WfpRuleNormalizer
         // and "010.0.0.1" (8.0.0.1), which would silently install a different network.
         IPAddress? address;
         var parsed = addressText.Contains(':')
-            ? IPAddress.TryParse(addressText, out address) &&
-              address.AddressFamily == AddressFamily.InterNetworkV6
+            ? TryParseIpv6(addressText, out address)
             : TryParseDottedDecimalIpv4(addressText, out address);
         if (!parsed || address is null)
         {
@@ -275,6 +274,27 @@ internal static class WfpRuleNormalizer
 
         address = new IPAddress(bytes);
         return true;
+    }
+
+    private static bool TryParseIpv6(
+        string text,
+        [NotNullWhen(true)] out IPAddress? address)
+    {
+        // IPAddress.TryParse also accepts "[2001:db8::1]:443" and silently drops the port.
+        address = null;
+        if (!text.All(character => char.IsAsciiHexDigit(character) || character is ':' or '.'))
+        {
+            return false;
+        }
+
+        if (text.Contains('.') &&
+            !TryParseDottedDecimalIpv4(text[(text.LastIndexOf(':') + 1)..], out _))
+        {
+            return false;
+        }
+
+        return IPAddress.TryParse(text, out address) &&
+            address.AddressFamily == AddressFamily.InterNetworkV6;
     }
 
     private static bool TryParsePrefixLength(string text, int bitCount, out int prefixLength)

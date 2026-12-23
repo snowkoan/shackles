@@ -117,6 +117,33 @@ public sealed class WfpRuleNormalizerTests
     }
 
     [TestMethod]
+    [DataRow("[2001:db8::1]:443")]
+    [DataRow("[2001:db8::1]")]
+    [DataRow("[2001:db8::]/32")]
+    [DataRow("2001:db8::1 /64")]
+    [DataRow("::ffff:10.1")]
+    [DataRow("2001:db8::010.0.0.1")]
+    [DataRow("2001:db8::1.2.3.4:5")]
+    public void ParseNetworkRejectsIpv6WithBracketsPortsOrNonDecimalEmbeddedIpv4(string network)
+    {
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            WfpRuleNormalizer.ParseNetwork(network, "remote"));
+
+        StringAssert.Contains(exception.Message, "is not a valid remote IPv4 or IPv6 network");
+    }
+
+    [TestMethod]
+    [DataRow("2001:db8::192.0.2.1", "2001:db8::c000:201/128")]
+    [DataRow("2001:DB8::/32", "2001:db8::/32")]
+    public void ParseNetworkAcceptsPlainIpv6Notation(string network, string expectedCanonicalText)
+    {
+        var parsed = WfpRuleNormalizer.ParseNetwork(network, "remote");
+
+        Assert.IsNotNull(parsed);
+        Assert.AreEqual(expectedCanonicalText, parsed.CanonicalText);
+    }
+
+    [TestMethod]
     [DataRow("192.0.2.0/+24")]
     [DataRow("192.0.2.0/ 24")]
     [DataRow("192.0.2.0/-0")]

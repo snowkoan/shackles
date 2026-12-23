@@ -61,7 +61,7 @@ combined with logical **AND**. An omitted optional field is not constrained.
 | Direction | Outbound, inbound, or both. |
 | IP version | IPv4, IPv6, or both. |
 | Protocol | Any, TCP, UDP, or best-effort ICMP. ICMP maps to protocol 1 for IPv4 and 58 for IPv6, but only when Windows attributes the operation to the selected application identity. |
-| Local network | One IPv4/IPv6 address or CIDR prefix, such as `192.0.2.10` or `2001:db8::/32`. A bare address becomes `/32` or `/128`. IPv4 must be written as four decimal octets; short forms such as `172.16` and leading zeros such as `010.0.0.1` are rejected rather than reinterpreted. The prefix length must be plain decimal digits. |
+| Local network | One IPv4/IPv6 address or CIDR prefix, such as `192.0.2.10` or `2001:db8::/32`. A bare address becomes `/32` or `/128`. IPv4 must be written as four decimal octets; short forms such as `172.16` and leading zeros such as `010.0.0.1` are rejected rather than reinterpreted. IPv6 must be written without brackets or a port, so `[2001:db8::1]:443` is rejected. The prefix length must be plain decimal digits. |
 | Remote network | One IPv4/IPv6 address or CIDR prefix, with the same format rules and normalization as the local network. |
 | Local port | One exact port from 1 through 65535, available only for TCP or UDP. |
 | Remote port | One exact port from 1 through 65535, available only for TCP or UDP. |
