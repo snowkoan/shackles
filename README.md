@@ -341,9 +341,9 @@ Network connectivity and `enterpriseAuthentication` are separate; SMB access sti
 
 ## Experimental process sandboxes workspace
 
-This launch-only workspace calls `Experimental_CreateProcessInSandbox` directly, with no MXC or AppContainer fallback. Shackles probes the exports and `Experimental_QuerySandboxSupport` at runtime, disabling **New sandbox** unless Windows advertises process creation.
+This launch-only workspace calls `Experimental_CreateProcessInSandbox` directly, with no MXC or AppContainer fallback. Shackles probes the exports and `Experimental_QuerySandboxSupport` at runtime, disabling **New sandbox** unless Windows advertises process creation. When the query export exists, its answer is final; if the query itself fails, support is reported as undetermined. Only builds without the query export fall back to a create call with no command line or policy, which enables launches only if Windows reaches argument validation (`ERROR_INVALID_PARAMETER`). Any other result keeps **New sandbox** disabled, and a process the fallback probe unexpectedly creates is terminated.
 
-The current policy covers optional AppContainer/LPAC identity, integrity, Win32k and UI limits, native filesystem rules, network/proxy capabilities, and environment handling. Native path rules do not change host ACLs. Each launch receives a separate OS-managed job whose handle the API does not expose.
+The current policy covers optional AppContainer/LPAC identity, integrity, Win32k and UI limits, native filesystem rules, network/proxy capabilities, and environment handling. Native path rules do not change host ACLs. Each directory can appear in a sandbox's policy only once. The optional read-only access to the target's directory and read/write access to an explicit working directory apply to that launch only; they are not added to the tab's policy and never override a policy rule for the same directory. Deny rules and proxy mode are rejected before launch when Windows does not advertise them (support bits `0x2` and `0x4`). If Windows rejects the clean environment block, the launch fails rather than silently inheriting Shackles' environment. Batch scripts (`.bat`, `.cmd`) are rejected; launch `cmd.exe /c` explicitly instead. Each launch receives a separate OS-managed job whose handle the API does not expose.
 
 > [!WARNING]
 > This API is experimental and build-dependent. The support query is authoritative; Shackles never writes feature overrides or fabricates support.
@@ -361,6 +361,8 @@ On Windows 11 25H2 build `26200.9106`, `processmodel.dll` exported both APIs but
 | `48433719` | `UxAccOptimization` | Disabled at image default |
 
 Forcing only the final gate in a disposable debugger process changed the mask from `0` to `1`, confirming the immediate cause without changing the host.
+
+Shackles reads these three gates (read-only) and lists their states in the workspace's support details. They are only the gates known so far: Windows can depend on others, so all three being enabled does not guarantee support.
 
 For research machines, the corresponding unsupported ViVeTool experiment is:
 

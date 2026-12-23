@@ -7,9 +7,10 @@ public sealed class ExperimentalSandbox : IDisposable
     private readonly object _operationGate = new();
     private readonly object _stateGate = new();
     private readonly SandboxIdentity _identity;
+    private readonly ExperimentalSandboxOptions _policy;
     private readonly Func<string?> _deleteProfile;
+    private readonly SandboxProcessLauncher _launcher;
     private readonly List<TrackedSandboxProcess> _processes = [];
-    private ExperimentalSandboxOptions _effectiveOptions;
     private bool _profileMayExist;
     private bool _closed;
     private bool _closing;
@@ -19,17 +20,19 @@ public sealed class ExperimentalSandbox : IDisposable
         SandboxIdentity identity,
         ExperimentalSandboxOptions options,
         Func<string?>? deleteProfile = null,
-        bool profileMayExist = false)
+        bool profileMayExist = false,
+        SandboxProcessLauncher? launcher = null)
     {
         _identity = identity;
-        _effectiveOptions = options;
+        _policy = options;
         _deleteProfile = deleteProfile ?? identity.TryDeleteProfile;
         _profileMayExist = profileMayExist;
+        _launcher = launcher ?? SandboxLauncher.Launch;
     }
 
     public event EventHandler<ExperimentalSandboxChangedEventArgs>? Changed;
 
-    public string DisplayName => _effectiveOptions.DisplayName;
+    public string DisplayName => _policy.DisplayName;
 
     public string Identity => _identity.ProfileName;
 
@@ -70,7 +73,9 @@ public sealed class ExperimentalSandbox : IDisposable
                 ObjectDisposedException.ThrowIf(_closed || _closing, this);
             }
 
-            var options = AddLaunchPathRules(_effectiveOptions, launchOptions);
+            var options = SandboxPolicyNormalizer.AddAutomaticRules(
+                _policy,
+                AutomaticLaunchRules(_policy, launchOptions));
             var warnings = new List<string>
             {
                 "Each launch receives its own OS-managed Job Object. Shackles " +
@@ -82,33 +87,31 @@ public sealed class ExperimentalSandbox : IDisposable
                 _profileMayExist = true;
             }
 
-            var process = SandboxLauncher.Launch(
+            var process = _launcher(
                 _identity,
                 options,
                 launchOptions,
                 warnings);
-            var added = false;
             try
             {
+                // Monitoring starts under the same lock so GetSnapshot cannot dispose an
+                // already-exited process before its wait is registered.
                 lock (_stateGate)
                 {
-                    _effectiveOptions = options;
                     _processes.Add(process);
-                    added = true;
+                    try
+                    {
+                        process.StartMonitoring(ProcessExited);
+                    }
+                    catch
+                    {
+                        _processes.Remove(process);
+                        throw;
+                    }
                 }
-
-                process.StartMonitoring(ProcessExited);
             }
             catch
             {
-                if (added)
-                {
-                    lock (_stateGate)
-                    {
-                        _processes.Remove(process);
-                    }
-                }
-
                 _ = process.TryTerminate();
                 process.Dispose();
                 throw;
@@ -128,7 +131,7 @@ public sealed class ExperimentalSandbox : IDisposable
         lock (_stateGate)
         {
             closed = _closed;
-            options = _effectiveOptions;
+            options = _policy;
             if (!_closing)
             {
                 for (var index = _processes.Count - 1; index >= 0; index--)
@@ -276,52 +279,44 @@ public sealed class ExperimentalSandbox : IDisposable
 
     public void Dispose() => _ = Close();
 
-    private static ExperimentalSandboxOptions AddLaunchPathRules(
-        ExperimentalSandboxOptions options,
+    private static List<ExperimentalSandboxFileRule> AutomaticLaunchRules(
+        ExperimentalSandboxOptions policy,
         ExperimentalSandboxLaunchOptions launchOptions)
     {
-        var rules = options.FileSystemRules.ToList();
-        if (options.UseAppContainer && launchOptions.IncludeTargetDirectoryReadAccess)
+        var rules = new List<ExperimentalSandboxFileRule>();
+        if (!policy.UseAppContainer)
         {
+            return rules;
+        }
+
+        if (launchOptions.IncludeTargetDirectoryReadAccess)
+        {
+            if (string.IsNullOrWhiteSpace(launchOptions.FileName))
+            {
+                throw new ArgumentException(
+                    "A valid executable path is required.",
+                    nameof(launchOptions));
+            }
+
             var executable = Path.GetFullPath(launchOptions.FileName);
             var directory = Path.GetDirectoryName(executable) ??
                 throw new ArgumentException(
                     "The executable does not have a parent directory.",
                     nameof(launchOptions));
-            AddIfMissing(
-                rules,
-                new ExperimentalSandboxFileRule(
-                    directory,
-                    ExperimentalSandboxFileAccess.ReadOnly));
+            rules.Add(new ExperimentalSandboxFileRule(
+                directory,
+                ExperimentalSandboxFileAccess.ReadOnly));
         }
 
-        if (options.UseAppContainer &&
-            launchOptions.IncludeWorkingDirectoryWriteAccess &&
+        if (launchOptions.IncludeWorkingDirectoryWriteAccess &&
             !string.IsNullOrWhiteSpace(launchOptions.WorkingDirectory))
         {
-            AddIfMissing(
-                rules,
-                new ExperimentalSandboxFileRule(
-                    launchOptions.WorkingDirectory,
-                    ExperimentalSandboxFileAccess.ReadWrite));
+            rules.Add(new ExperimentalSandboxFileRule(
+                launchOptions.WorkingDirectory,
+                ExperimentalSandboxFileAccess.ReadWrite));
         }
 
-        return SandboxPolicyNormalizer.Normalize(
-            options with { FileSystemRules = rules });
-    }
-
-    private static void AddIfMissing(
-        List<ExperimentalSandboxFileRule> rules,
-        ExperimentalSandboxFileRule candidate)
-    {
-        var normalized = SandboxPolicyNormalizer.NormalizeRule(candidate);
-        if (!rules.Any(rule => string.Equals(
-                rule.Path,
-                normalized.Path,
-                StringComparison.OrdinalIgnoreCase)))
-        {
-            rules.Add(normalized);
-        }
+        return rules;
     }
 
     private void ProcessExited(TrackedSandboxProcess process)

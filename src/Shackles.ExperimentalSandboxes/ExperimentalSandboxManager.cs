@@ -7,6 +7,7 @@ public sealed class ExperimentalSandboxManager : IDisposable
     private readonly object _gate = new();
     private readonly List<ExperimentalSandbox> _sandboxes = [];
     private readonly Func<ExperimentalSandboxSupport> _probe;
+    private readonly SandboxProcessLauncher? _launcher;
     private ExperimentalSandboxSupport _support;
     private bool _disposed;
 
@@ -14,10 +15,13 @@ public sealed class ExperimentalSandboxManager : IDisposable
     {
     }
 
-    internal ExperimentalSandboxManager(Func<ExperimentalSandboxSupport> probe)
+    internal ExperimentalSandboxManager(
+        Func<ExperimentalSandboxSupport> probe,
+        SandboxProcessLauncher? launcher = null)
     {
         ArgumentNullException.ThrowIfNull(probe);
         _probe = probe;
+        _launcher = launcher;
         _support = probe();
     }
 
@@ -64,7 +68,7 @@ public sealed class ExperimentalSandboxManager : IDisposable
         ThrowIfDisposed();
         var normalized = SandboxPolicyNormalizer.Normalize(sandboxOptions);
         var identity = SandboxIdentity.Create(normalized.UseAppContainer);
-        var sandbox = new ExperimentalSandbox(identity, normalized);
+        var sandbox = new ExperimentalSandbox(identity, normalized, launcher: _launcher);
         try
         {
             var launch = sandbox.Launch(launchOptions);

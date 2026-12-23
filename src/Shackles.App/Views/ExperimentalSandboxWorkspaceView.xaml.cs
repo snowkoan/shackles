@@ -165,7 +165,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         try
         {
             _loadedCard.Refresh();
-            SyncEffectiveRulesToDraft(_loadedCard);
+            SyncPolicyRulesToDraft(_loadedCard);
             var draft = _loadedCard.Draft;
             SandboxNameTextBox.Text = draft.Name;
             UseAppContainerCheckBox.IsChecked = draft.UseAppContainer;
@@ -227,9 +227,9 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         }
 
         var draft = _loadedCard.Draft;
-        draft.ExecutablePath = ExecutablePathTextBox.Text.Trim();
+        draft.ExecutablePath = PathInput.Clean(ExecutablePathTextBox.Text);
         draft.Arguments = ArgumentsTextBox.Text;
-        draft.WorkingDirectory = WorkingDirectoryTextBox.Text.Trim();
+        draft.WorkingDirectory = PathInput.Clean(WorkingDirectoryTextBox.Text);
         draft.IncludeTargetAccess = IncludeTargetAccessCheckBox.IsChecked == true;
         draft.IncludeWorkingDirectoryWriteAccess =
             IncludeWorkingDirectoryWriteAccessCheckBox.IsChecked == true;
@@ -274,7 +274,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         _loadedCard.Refresh();
         if (_loadedCard.IsActive)
         {
-            SyncEffectiveRulesToDraft(_loadedCard);
+            SyncPolicyRulesToDraft(_loadedCard);
         }
 
         var draft = _loadedCard.Draft;
@@ -329,7 +329,9 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             System.Globalization.CultureInfo.CurrentCulture);
         MemberProcessList.ItemsSource = processIds.Select(processId => $"PID {processId}").ToArray();
         LifetimeSummaryText.Text = _loadedCard.IsActive
-            ? "Identity and Windows profile remain until this tab closes or Shackles exits. " +
+            ? (snapshot?.Options.UseAppContainer == true
+                  ? "Identity and Windows profile remain until this tab closes or Shackles exits. "
+                  : "The sandbox identity remains until this tab closes or Shackles exits. ") +
               "Every launch receives a separate OS-managed Job Object."
             : "Nothing exists in Windows until the first successful launch.";
         DenySupportText.Text = _manager is { } manager
@@ -396,8 +398,8 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             ExecutablePathTextBox.Text = dialog.FileName;
             ShowNotice(
                 _loadedCard?.IsActive == true
-                    ? "The target is ready. Its directory will be added to the " +
-                      "tab's native read-only policy when launched."
+                    ? "The target is ready. Automatic directory access applies to " +
+                      "that launch only and is not added to the tab's policy."
                     : "The target is part of this draft. Nothing has been launched.");
         }
     }
@@ -441,7 +443,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             return;
         }
 
-        var path = FileSystemPathTextBox.Text.Trim();
+        var path = PathInput.Clean(FileSystemPathTextBox.Text);
         if (path.Length == 0)
         {
             ShowNotice("Enter an existing directory path.");
@@ -452,7 +454,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(path);
+            fullPath = PathInput.NormalizeFullPath(path);
         }
         catch (Exception exception)
         {
@@ -471,7 +473,6 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         if (existing is not null)
         {
             existing.AccessIndex = Math.Max(0, FileSystemAccessComboBox.SelectedIndex);
-            FileSystemRuleList.Items.Refresh();
             ShowNotice("The existing rule was updated.");
         }
         else
@@ -548,15 +549,34 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
 
     private async void CreateAndLaunch_Click(object sender, RoutedEventArgs e)
     {
-        if (_loadedCard is null || _isBusy || _manager is null || _loadedCard.NeedsCleanup)
+        var existingSandbox = _loadedCard?.Sandbox is not null;
+        var failure = await LaunchLoadedCardAsync().ConfigureAwait(true);
+        if (failure is null)
         {
             return;
+        }
+
+        MessageBox.Show(
+            Window.GetWindow(this),
+            failure.Message,
+            existingSandbox
+                ? "Could not launch in experimental sandbox"
+                : "Could not create experimental sandbox",
+            MessageBoxButton.OK,
+            MessageBoxImage.Error);
+    }
+
+    internal async Task<Exception?> LaunchLoadedCardAsync()
+    {
+        if (_loadedCard is null || _isBusy || _manager is null || _loadedCard.NeedsCleanup)
+        {
+            return null;
         }
 
         SaveControlsToDraft();
         if (!ValidateLaunchDraft(_loadedCard.Draft))
         {
-            return;
+            return null;
         }
 
         var card = _loadedCard;
@@ -573,8 +593,10 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                 var creation = await Task.Run(() =>
                     manager.CreateAndLaunch(sandboxOptions, launchOptions)).ConfigureAwait(true);
                 launch = creation.FirstLaunch;
-                card.Attach(creation.Sandbox);
+                // Attach reads the snapshot after subscribing, so an exit raised before
+                // the subscription is still reflected on the card.
                 creation.Sandbox.Changed += SandboxChanged;
+                card.Attach(creation.Sandbox);
             }
             else
             {
@@ -584,16 +606,18 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                 card.Refresh();
             }
 
-            SyncEffectiveRulesToDraft(card);
+            SyncPolicyRulesToDraft(card);
             if (_cards.Contains(card))
             {
                 SandboxList.SelectedItem = card;
                 LoadSelectedCard();
-                ShowNotice(
-                    $"Launched PID {launch.ProcessId} with identity " +
-                    $"{card.Sandbox!.Identity}." +
-                    (launch.Warnings.Count > 0 ? " " + string.Join(" ", launch.Warnings) : string.Empty));
+                ShowNotice(DescribeLaunch(
+                    launch,
+                    card.Sandbox!.Identity,
+                    card.Snapshot?.Options.UseAppContainer == true));
             }
+
+            return null;
         }
         catch (Exception exception)
         {
@@ -607,14 +631,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                     ? "Launch failed. The existing sandbox tab remains available."
                     : "Launch failed. The draft remains editable; any profile created " +
                       "during the attempt was cleaned up.");
-            MessageBox.Show(
-                Window.GetWindow(this),
-                exception.Message,
-                existingSandbox is not null
-                    ? "Could not launch in experimental sandbox"
-                    : "Could not create experimental sandbox",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            return exception;
         }
         finally
         {
@@ -626,6 +643,15 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             }
         }
     }
+
+    internal static string DescribeLaunch(
+        ExperimentalSandboxLaunchResult launch,
+        string identity,
+        bool useAppContainer) =>
+        (useAppContainer
+            ? $"Launched PID {launch.ProcessId} with AppContainer profile {identity}."
+            : $"Launched PID {launch.ProcessId} without an AppContainer profile.") +
+        (launch.Warnings.Count > 0 ? " " + string.Join(" ", launch.Warnings) : string.Empty);
 
     private async void CloseSandbox_Click(object sender, RoutedEventArgs e)
     {
@@ -652,16 +678,14 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
 
         if (card.Sandbox is { } sandbox)
         {
-            var trackedCount = sandbox.GetSnapshot().ProcessIds.Count;
-            var question = trackedCount == 0
-                ? $"Close '{card.DisplayName}' and delete its Windows profile?"
-                : $"Close '{card.DisplayName}'? This terminates {trackedCount} directly " +
-                  $"launched process{(trackedCount == 1 ? string.Empty : "es")} and " +
-                  "deletes its Windows profile. The API does not expose the internal " +
-                  "Job Objects, so descendant lifetime cannot be inspected here.";
+            var snapshot = sandbox.GetSnapshot();
+            var trackedCount = snapshot.ProcessIds.Count;
             var answer = MessageBox.Show(
                 Window.GetWindow(this),
-                question,
+                BuildCloseQuestion(
+                    card.DisplayName,
+                    trackedCount,
+                    snapshot.Options.UseAppContainer),
                 "Close experimental sandbox",
                 MessageBoxButton.YesNo,
                 trackedCount == 0 ? MessageBoxImage.Question : MessageBoxImage.Warning,
@@ -682,6 +706,25 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
+    }
+
+    internal static string BuildCloseQuestion(
+        string displayName,
+        int trackedCount,
+        bool useAppContainer)
+    {
+        if (trackedCount == 0)
+        {
+            return useAppContainer
+                ? $"Close '{displayName}' and delete its Windows profile?"
+                : $"Close '{displayName}'?";
+        }
+
+        return $"Close '{displayName}'? This terminates {trackedCount} directly " +
+               $"launched process{(trackedCount == 1 ? string.Empty : "es")}" +
+               (useAppContainer ? " and deletes its Windows profile" : string.Empty) +
+               ". The API does not expose the internal Job Objects, so descendant " +
+               "lifetime cannot be inspected here.";
     }
 
     internal async Task<ExperimentalSandboxCleanupResult?> CloseSandboxAsync(ExperimentalSandboxCard card)
@@ -775,7 +818,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                 draft.UseAppContainer && draft.IncludeWorkingDirectoryWriteAccess
         };
 
-    private bool ValidateLaunchDraft(ExperimentalSandboxDraft draft)
+    internal bool ValidateLaunchDraft(ExperimentalSandboxDraft draft)
     {
         var support = _manager?.Support;
         if (support?.IsAvailable != true)
@@ -808,11 +851,21 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             return false;
         }
 
-        if (draft.FileRules.Any(rule => rule.AccessIndex == 2) &&
+        if (draft.UseAppContainer &&
+            draft.FileRules.Any(rule => rule.AccessIndex == 2) &&
             support.FileSystemDenySupportKnown &&
             !support.SupportsFileSystemDeny)
         {
             ShowNotice("This Windows build does not advertise filesystem deny rules.");
+            return false;
+        }
+
+        if (draft.UseAppContainer &&
+            draft.NetworkModeIndex == 2 &&
+            !support.SupportsLegacyProxy)
+        {
+            ShowNotice("This Windows build does not advertise proxy network policy.");
+            NetworkModeComboBox.Focus();
             return false;
         }
 
@@ -919,7 +972,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
         });
     }
 
-    private static void SyncEffectiveRulesToDraft(ExperimentalSandboxCard card)
+    private static void SyncPolicyRulesToDraft(ExperimentalSandboxCard card)
     {
         var snapshot = card.Snapshot;
         if (snapshot is null)
@@ -1026,6 +1079,12 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                                  support.SupportsFileSystemDeny;
         }
 
+        if (NetworkModeComboBox.Items.Count > 2 &&
+            NetworkModeComboBox.Items[2] is ComboBoxItem proxyItem)
+        {
+            proxyItem.IsEnabled = support.SupportsLegacyProxy;
+        }
+
         DenySupportText.Text = DenySupportDescription(support);
         UpdateActionState();
     }
@@ -1062,7 +1121,9 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
     private static string ShortFeatureName(string name) =>
         name.EndsWith("core", StringComparison.OrdinalIgnoreCase)
             ? "core"
-            : "specification";
+            : name.EndsWith("specification", StringComparison.OrdinalIgnoreCase)
+                ? "specification"
+                : name;
 
     private static string DenySupportDescription(
         ExperimentalSandboxSupport support)
@@ -1195,8 +1256,8 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
                        string.Equals(draftCard.Draft.Name.Trim(), sandbox.DisplayName, StringComparison.Ordinal)
                 ? draftCard
                 : new ExperimentalSandboxCard(sandbox.DisplayName);
-            card.Attach(sandbox);
             sandbox.Changed += SandboxChanged;
+            card.Attach(sandbox);
             if (!_cards.Contains(card)) { _cards.Add(card); }
             SandboxList.SelectedItem = card;
             LoadSelectedCard();
@@ -1218,7 +1279,7 @@ public sealed partial class ExperimentalSandboxWorkspaceView : UserControl, IDis
             }
             if (_loadedCard is not null) { LoadSelectedCard(); }
             return results.Where(result => !result.Completed)
-                .SelectMany(result => result.Warnings.Select(warning => $"Experimental sandbox '{result.DisplayName}': {warning}"))
+                .SelectMany(result => result.Warnings.Select(warning => $"Sandbox '{result.DisplayName}': {warning}"))
                 .ToArray();
         }
         finally { if (!_disposed) { SetBusy(false); } }

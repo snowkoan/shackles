@@ -10,23 +10,32 @@ internal static class SandboxSupportProbe
 {
     internal const uint CoreFeatureId = 61389575;
     internal const uint SpecificationFeatureId = 61155944;
+    internal const uint RolloutFeatureId = 48433719;
     internal const ulong CreateCapability = 0x1;
     private const int ErrorNotSupported = 50;
+    private const int ErrorInvalidParameter = 87;
     private const int ErrorCallNotImplemented = 120;
     private const int ENotImplemented = unchecked((int)0x80004001);
     private const uint BootFeatureConfiguration = 0;
     private const uint RuntimeFeatureConfiguration = 1;
 
-    private static readonly (uint Id, string Name)[] RequiredFeatureIds =
+    private static readonly (uint Id, string Name)[] KnownFeatureIds =
     [
         (CoreFeatureId, "BaseContainer core"),
-        (SpecificationFeatureId, "BaseContainer sandbox specification")
+        (SpecificationFeatureId, "BaseContainer sandbox specification"),
+        (RolloutFeatureId, "UxAccOptimization")
     ];
 
-    internal static unsafe ExperimentalSandboxSupport Probe()
+    internal static ExperimentalSandboxSupport Probe() =>
+        Probe(SandboxNativeApi.TryLoad, ReadKnownFeatureStates());
+
+    internal static ExperimentalSandboxSupport Probe(
+        SandboxNativeApiLoader load,
+        ExperimentalFeatureState[] features)
     {
+        ArgumentNullException.ThrowIfNull(load);
+        ArgumentNullException.ThrowIfNull(features);
         var osVersion = Environment.OSVersion.Version;
-        var features = ReadRequiredFeatureStates();
         var processModelVersion = ReadProcessModelVersion();
         if (!OperatingSystem.IsWindows())
         {
@@ -42,7 +51,7 @@ internal static class SandboxSupportProbe
                 features);
         }
 
-        if (!SandboxNativeApi.TryLoad(
+        if (!load(
                 out var loaded,
                 out var failure,
                 out var libraryPresent,
@@ -66,58 +75,77 @@ internal static class SandboxSupportProbe
         }
 
         using var api = loaded!;
-        if (api.Query is not null)
-        {
-            ulong capabilities = 0;
-            Marshal.SetLastPInvokeError(0);
-            var queried = api.Query(&capabilities);
-            if (queried != 0)
-            {
-                var available = (capabilities & CreateCapability) != 0;
-                return Create(
-                    available
-                        ? ExperimentalSandboxAvailability.Available
-                        : ExperimentalSandboxAvailability.FeatureDisabled,
-                    available
-                        ? "Windows reports that Experimental_CreateProcessInSandbox is available."
-                        : BuildDisabledSummary(features, null),
-                    osVersion,
-                    processModelVersion,
-                    true,
-                    true,
-                    capabilities,
-                    null,
-                    features);
-            }
-        }
+        return api.QueryExportPresent
+            ? ProbeWithSupportQuery(api, osVersion, processModelVersion, features)
+            : ProbeWithCreateCall(api, osVersion, processModelVersion, features);
+    }
 
-        var processInformation = new NativeProcessInformation();
-        Marshal.SetLastPInvokeError(0);
-        var result = api.Create(
-            0,
-            null,
-            0,
-            0,
-            0,
-            ProcessCreationFlags.None,
-            0,
-            0,
-            null,
-            0,
-            null,
-            0,
-            &processInformation);
-        var error = Marshal.GetLastPInvokeError();
-        if (result != 0)
+    private static ExperimentalSandboxSupport ProbeWithSupportQuery(
+        ISandboxNativeApi api,
+        Version osVersion,
+        string? processModelVersion,
+        ExperimentalFeatureState[] features)
+    {
+        if (!api.TryQuerySupport(out var capabilities, out var error))
         {
-            CloseUnexpectedProbeHandles(processInformation);
             return Create(
-                ExperimentalSandboxAvailability.Available,
-                "Windows accepted the experimental sandbox create contract.",
+                ExperimentalSandboxAvailability.ProbeFailed,
+                "Experimental_QuerySandboxSupport failed" +
+                (error == 0 ? string.Empty : $" with {error} ({new Win32Exception(error).Message})") +
+                ". The support query is authoritative, so Shackles keeps process " +
+                "sandbox creation unavailable.",
                 osVersion,
                 processModelVersion,
                 true,
-                api.Query is not null,
+                true,
+                null,
+                error == 0 ? null : error,
+                features);
+        }
+
+        var available = (capabilities & CreateCapability) != 0;
+        return Create(
+            available
+                ? ExperimentalSandboxAvailability.Available
+                : ExperimentalSandboxAvailability.FeatureDisabled,
+            available
+                ? "Windows reports that Experimental_CreateProcessInSandbox is available."
+                : BuildDisabledSummary(features, null),
+            osVersion,
+            processModelVersion,
+            true,
+            true,
+            capabilities,
+            null,
+            features);
+    }
+
+    private static ExperimentalSandboxSupport ProbeWithCreateCall(
+        ISandboxNativeApi api,
+        Version osVersion,
+        string? processModelVersion,
+        ExperimentalFeatureState[] features)
+    {
+        if (api.TryCreateProcess(
+                null,
+                null,
+                null,
+                null,
+                ProcessCreationFlags.None,
+                0,
+                out var processInformation,
+                out var error))
+        {
+            return Create(
+                ExperimentalSandboxAvailability.ProbeFailed,
+                $"Experimental_CreateProcessInSandbox unexpectedly created PID " +
+                $"{processInformation.ProcessId} for a probe without a command line. " +
+                TerminateUnexpectedProbeProcess(processInformation) +
+                " Shackles cannot confirm the launch contract on this build.",
+                osVersion,
+                processModelVersion,
+                true,
+                false,
                 null,
                 null,
                 features);
@@ -131,22 +159,23 @@ internal static class SandboxSupportProbe
                 osVersion,
                 processModelVersion,
                 true,
-                api.Query is not null,
+                false,
                 null,
                 error,
                 features);
         }
 
-        if (error != 0)
+        if (error == ErrorInvalidParameter)
         {
             return Create(
                 ExperimentalSandboxAvailability.Available,
-                "The API reached normal argument validation, so the experimental " +
-                "sandbox feature appears enabled.",
+                "This build has no Experimental_QuerySandboxSupport export. The create " +
+                "API reached normal argument validation, so the experimental sandbox " +
+                "feature appears enabled.",
                 osVersion,
                 processModelVersion,
                 true,
-                api.Query is not null,
+                false,
                 null,
                 error,
                 features);
@@ -154,13 +183,18 @@ internal static class SandboxSupportProbe
 
         return Create(
             ExperimentalSandboxAvailability.ProbeFailed,
-            "The experimental sandbox API rejected the safe probe without reporting an error.",
+            "This build has no Experimental_QuerySandboxSupport export, and the create " +
+            "API rejected the safe probe " +
+            (error == 0
+                ? "without reporting an error."
+                : $"with {error} ({new Win32Exception(error).Message}).") +
+            " Shackles cannot confirm that process sandbox creation is available.",
             osVersion,
             processModelVersion,
             true,
-            api.Query is not null,
+            false,
             null,
-            null,
+            error == 0 ? null : error,
             features);
     }
 
@@ -188,27 +222,25 @@ internal static class SandboxSupportProbe
     internal static bool IsUnsupportedError(int error) =>
         error is ErrorNotSupported or ErrorCallNotImplemented or ENotImplemented;
 
-    private static string BuildDisabledSummary(
-        ExperimentalFeatureState[] features,
+    internal static string BuildDisabledSummary(
+        IReadOnlyList<ExperimentalFeatureState> features,
         int? error)
     {
         var detail = error.HasValue
             ? $"Windows returned {error.Value} ({new Win32Exception(error.Value).Message}). "
             : string.Empty;
-        var enabled = features
-            .Where(feature =>
-                feature.ConfigurationState ==
-                ExperimentalFeatureConfigurationState.Enabled)
-            .Select(feature => feature.Id.ToString(CultureInfo.InvariantCulture))
-            .ToArray();
-        var state = enabled.Length == features.Length
-            ? "Both known Feature Store configurations are enabled."
-            : "The Windows Feature Store does not report both known BaseContainer " +
-              "feature IDs as enabled: " +
-              string.Join(
-                  ", ",
-                  features.Select(feature =>
-                      $"{feature.Id} ({FormatConfigurationState(feature.ConfigurationState)})")) + ".";
+        var states = string.Join(
+            ", ",
+            features.Select(feature =>
+                $"{feature.Id} ({FormatConfigurationState(feature.ConfigurationState)})"));
+        var state = features.Count == 0
+            ? "Feature Store state is unavailable."
+            : features.All(feature =>
+                feature.ConfigurationState == ExperimentalFeatureConfigurationState.Enabled)
+                ? $"Every Feature Store gate Shackles checks is enabled: {states}. " +
+                  "Windows may depend on other gates that Shackles does not read."
+                : $"Feature Store gates Shackles checks: {states}. " +
+                  "These are only the known gates; Windows may depend on others.";
         return detail +
                "processmodel.dll exports Experimental_CreateProcessInSandbox, but " +
                "Windows does not make process sandbox creation available on this " +
@@ -226,11 +258,11 @@ internal static class SandboxSupportProbe
             _ => "unknown"
         };
 
-    private static ExperimentalFeatureState[] ReadRequiredFeatureStates()
+    internal static ExperimentalFeatureState[] ReadKnownFeatureStates()
     {
         if (!OperatingSystem.IsWindows())
         {
-            return RequiredFeatureIds
+            return KnownFeatureIds
                 .Select(feature => new ExperimentalFeatureState(
                     feature.Id,
                     feature.Name,
@@ -239,7 +271,7 @@ internal static class SandboxSupportProbe
                 .ToArray();
         }
 
-        return RequiredFeatureIds
+        return KnownFeatureIds
             .Select(feature => ReadFeatureState(feature.Id, feature.Name))
             .ToArray();
     }
@@ -315,17 +347,25 @@ internal static class SandboxSupportProbe
         }
     }
 
-    private static void CloseUnexpectedProbeHandles(
+    private static string TerminateUnexpectedProbeProcess(
         NativeProcessInformation processInformation)
     {
-        if (processInformation.Process != 0 && processInformation.Process != -1)
+        // Zero and the -1 current-process pseudo handle must never be terminated or closed.
+        using var thread = processInformation.Thread is 0 or -1
+            ? null
+            : new SafeThreadHandle(processInformation.Thread);
+        if (processInformation.Process is 0 or -1)
         {
-            _ = NativeMethods.CloseHandle(processInformation.Process);
+            return "Windows did not return a process handle to terminate.";
         }
 
-        if (processInformation.Thread != 0 && processInformation.Thread != -1)
+        using var process = new SafeProcessHandle(processInformation.Process);
+        if (NativeMethods.TerminateProcess(process, 1) != 0)
         {
-            _ = NativeMethods.CloseHandle(processInformation.Thread);
+            return "Shackles terminated it.";
         }
+
+        var error = Marshal.GetLastPInvokeError();
+        return $"Shackles could not terminate it: {new Win32Exception(error).Message}";
     }
 }
