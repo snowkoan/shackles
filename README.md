@@ -217,9 +217,10 @@ Windows Insider Beta enablement route and retail code-integrity requirements.
 7. Inspect **Processes using this session** and **Session activity**. The activity
    feed includes the process and observed target for blocked file and registry
    operations and records selected processes plus newly created root and child
-   processes. Child-launch rows name the child (**Blocked child** or **Child
-   process**), not the process that started it. Use **Save logs…** to export the
-   retained feed as a UTF-8 tab-separated file.
+   processes. Child-launch rows name the process that started the child and show
+   the child (**Blocked child** or **Child process**) on the target line. If WESP
+   does not report that process, the row names only the child. Use **Save
+   logs…** to export the retained feed as a UTF-8 tab-separated file.
    Select **Close blocking session** when finished. Selected existing processes
    remain running; Shackles requests termination only of roots it launched.
 

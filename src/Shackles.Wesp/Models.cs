@@ -119,7 +119,8 @@ public enum WespActivityProcessRole
 
     /// <summary>
     /// The child process being created. For a blocked launch this is the child
-    /// that was denied, not the process that attempted to start it.
+    /// that was denied; <see cref="WespActivity.CreatorProcessName"/> names the
+    /// process that attempted to start it when WESP reported one.
     /// </summary>
     NewProcess
 }
@@ -136,4 +137,16 @@ public sealed record WespActivity(
     ulong EventId)
 {
     public WespActivityProcessRole ProcessRole { get; init; }
+
+    /// <summary>
+    /// For a child-process launch, the image name of the process whose thread
+    /// created the child, or null when WESP did not report it.
+    /// </summary>
+    public string? CreatorProcessName { get; init; }
+
+    /// <summary>
+    /// For a child-process launch, the PID of the process whose thread created
+    /// the child, or null when WESP did not report it.
+    /// </summary>
+    public int? CreatorProcessId { get; init; }
 }

@@ -74,56 +74,22 @@ public sealed class WespActivityCaptureTests
     }
 
     [TestMethod]
-    public void DrainSucceedsImmediatelyWithoutCallbacks()
+    public void AbortedBufferDuringTeardownIsNotCountedAsLoss()
     {
-        var tracker = new WespCallbackTracker();
+        const int operationAborted = unchecked((int)0x800703E3);
 
-        Assert.IsTrue(tracker.WaitForDrain(0));
+        Assert.IsFalse(WespEventQueue.IsBufferLoss(operationAborted, closing: true));
+        Assert.IsTrue(WespEventQueue.IsBufferLoss(operationAborted, closing: false));
     }
 
     [TestMethod]
-    public void DrainTimesOutWhileACallbackIsRunning()
+    public void OtherBufferFailuresAreLossEvenDuringTeardown()
     {
-        var tracker = new WespCallbackTracker();
-        tracker.Enter();
+        const int accessDenied = unchecked((int)0x80070005);
 
-        Assert.IsFalse(tracker.WaitForDrain(20));
-        Assert.AreEqual(1, tracker.InFlight);
-
-        tracker.Exit();
-        Assert.IsTrue(tracker.WaitForDrain(0));
-    }
-
-    [TestMethod]
-    public void DrainWaitsForACallbackOnAnotherThread()
-    {
-        var tracker = new WespCallbackTracker();
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        var callback = Task.Run(() =>
-        {
-            tracker.Enter();
-            entered.Set();
-            release.Wait(TimeSpan.FromSeconds(10));
-            tracker.Exit();
-        });
-        Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(10)));
-
-        var drain = Task.Run(() => tracker.WaitForDrain(10_000));
-        Assert.IsFalse(drain.Wait(50));
-        release.Set();
-
-        Assert.IsTrue(drain.Wait(TimeSpan.FromSeconds(10)));
-        Assert.IsTrue(drain.Result);
-        Assert.IsTrue(callback.Wait(TimeSpan.FromSeconds(10)));
-    }
-
-    [TestMethod]
-    public void ExitWithoutEnterIsRejected()
-    {
-        var tracker = new WespCallbackTracker();
-
-        _ = Assert.ThrowsExactly<InvalidOperationException>(tracker.Exit);
+        Assert.IsTrue(WespEventQueue.IsBufferLoss(accessDenied, closing: true));
+        Assert.IsFalse(WespEventQueue.IsBufferLoss(0, closing: true));
+        Assert.IsFalse(WespEventQueue.IsBufferLoss(0, closing: false));
     }
 
     private static WespActivityCaptureHealth CreateHealth(int buffers)

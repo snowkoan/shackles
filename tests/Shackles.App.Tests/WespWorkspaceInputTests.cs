@@ -160,6 +160,21 @@ public sealed class WespWorkspaceInputTests
                 501,
                 EventId: 9)
             {
+                ProcessRole = WespActivityProcessRole.NewProcess,
+                CreatorProcessName = "=launcher.exe",
+                CreatorProcessId = 400
+            }),
+            WespWorkspaceView.CreateActivityRow(new WespActivity(
+                DateTimeOffset.Parse("2026-12-22T10:00:01+00:00", System.Globalization.CultureInfo.InvariantCulture),
+                WespActivityKind.Blocked,
+                WespActivityResourceKind.Process,
+                "Child application launch blocked",
+                "other.exe",
+                @"C:\Tools\other.exe",
+                "other.exe",
+                502,
+                EventId: 10)
+            {
                 ProcessRole = WespActivityProcessRole.NewProcess
             })
         };
@@ -173,25 +188,68 @@ public sealed class WespWorkspaceInputTests
             DateTimeOffset.UnixEpoch);
         var lines = writer.ToString().Split(Environment.NewLine);
 
-        Assert.AreEqual("Format version\t2", lines[1]);
+        Assert.AreEqual("Format version\t3", lines[1]);
         StringAssert.StartsWith(lines[3], "Activity capture\tListening. Activity loss");
         var header = lines.Single(line => line.StartsWith("ObservedAt\t", StringComparison.Ordinal)).Split('\t');
         var row = lines.Single(line => line.Contains("\t501\t", StringComparison.Ordinal)).Split('\t');
         Assert.AreEqual("NewProcess", row[Array.IndexOf(header, "ProcessRole")]);
         Assert.AreEqual("'=evil.exe", row[Array.IndexOf(header, "ProcessName")]);
+        Assert.AreEqual("'=launcher.exe", row[Array.IndexOf(header, "CreatorProcessName")]);
+        Assert.AreEqual("400", row[Array.IndexOf(header, "CreatorProcessId")]);
         Assert.AreEqual("'=evil.exe", row[Array.IndexOf(header, "ConfiguredRule")]);
+        var withoutCreator = lines.Single(line => line.Contains("\t502\t", StringComparison.Ordinal)).Split('\t');
+        Assert.AreEqual(string.Empty, withoutCreator[Array.IndexOf(header, "CreatorProcessName")]);
+        Assert.AreEqual(string.Empty, withoutCreator[Array.IndexOf(header, "CreatorProcessId")]);
     }
 
     [TestMethod]
-    public void ChildLaunchRowsAreLabeledAsTheChildProcess()
+    public void ChildLaunchRowsWithoutACreatorAreLabeledAsTheChildProcess()
     {
         var blocked = WespWorkspaceView.CreateActivityRow(Activity(WespActivityKind.Blocked, WespActivityProcessRole.NewProcess));
         var started = WespWorkspaceView.CreateActivityRow(Activity(WespActivityKind.ProcessStarted, WespActivityProcessRole.NewProcess));
         var actor = WespWorkspaceView.CreateActivityRow(Activity(WespActivityKind.Blocked, WespActivityProcessRole.Actor));
 
         Assert.AreEqual("Blocked child: child.exe · PID 77", blocked.Process);
+        Assert.AreEqual(@"Target: C:\Tools\child.exe", blocked.Target);
         Assert.AreEqual("Child process: child.exe · PID 77", started.Process);
         Assert.AreEqual("Process: child.exe · PID 77", actor.Process);
+    }
+
+    [TestMethod]
+    public void ChildLaunchRowsWithACreatorNameTheCreatorAndTheChild()
+    {
+        var blocked = WespWorkspaceView.CreateActivityRow(
+            Activity(WespActivityKind.Blocked, WespActivityProcessRole.NewProcess) with
+            {
+                CreatorProcessName = "Cursor.exe",
+                CreatorProcessId = 4120
+            });
+        var started = WespWorkspaceView.CreateActivityRow(
+            Activity(WespActivityKind.ProcessStarted, WespActivityProcessRole.NewProcess) with
+            {
+                CreatorProcessName = "Unknown process",
+                CreatorProcessId = 4120
+            });
+
+        Assert.AreEqual("Process: Cursor.exe · PID 4120", blocked.Process);
+        Assert.AreEqual(@"Blocked child: C:\Tools\child.exe · PID 77", blocked.Target);
+        Assert.AreEqual("Process: Unknown process · PID 4120", started.Process);
+        Assert.AreEqual(@"Child process: C:\Tools\child.exe · PID 77", started.Target);
+    }
+
+    [TestMethod]
+    public void CreatorIsIgnoredForRowsThatAreNotChildLaunches()
+    {
+        var actor = WespWorkspaceView.CreateActivityRow(
+            Activity(WespActivityKind.Blocked, WespActivityProcessRole.Actor) with
+            {
+                CreatorProcessName = "Cursor.exe",
+                CreatorProcessId = 4120
+            });
+
+        Assert.IsFalse(actor.HasCreator);
+        Assert.AreEqual("Process: child.exe · PID 77", actor.Process);
+        Assert.AreEqual(@"Target: C:\Tools\child.exe", actor.Target);
     }
 
     [TestMethod]

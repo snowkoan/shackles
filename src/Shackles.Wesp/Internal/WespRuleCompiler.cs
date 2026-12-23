@@ -697,9 +697,10 @@ internal static class WespRuleCompiler
         {
             if (eventQueue is not null && activity is not null)
             {
-                config.NewProcessIncludeInNotification = 1;
-                config.NewProcessPropertiesCount = (uint)ActivityProcessProperties.Length;
-                config.NewProcessProperties = (nint)activityProperties;
+                ConfigureProcessActivityCapture(
+                    ref config,
+                    (nint)activityProperties,
+                    (uint)ActivityProcessProperties.Length);
             }
 
             NativeContextKeyUpdate update = default;
@@ -722,6 +723,23 @@ internal static class WespRuleCompiler
                 eventQueue,
                 activity);
         }
+    }
+
+    // The child's parent can be chosen with PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    // so the creator is read from the creating thread's owning process, which is
+    // reported only inside the creating thread's info.
+    internal static void ConfigureProcessActivityCapture(
+        ref NativeProcessCreateConfig config,
+        nint processProperties,
+        uint processPropertiesCount)
+    {
+        config.NewProcessIncludeInNotification = 1;
+        config.NewProcessPropertiesCount = processPropertiesCount;
+        config.NewProcessProperties = processProperties;
+        config.CreatingThreadIncludeInNotification = 1;
+        config.CreatingThreadOwningProcessIncludeInNotification = 1;
+        config.CreatingThreadOwningProcessPropertiesCount = processPropertiesCount;
+        config.CreatingThreadOwningProcessProperties = processProperties;
     }
 
     private static unsafe nint CreateIoRule(

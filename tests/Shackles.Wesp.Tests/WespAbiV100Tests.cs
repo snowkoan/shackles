@@ -86,9 +86,36 @@ public sealed class WespAbiV100Tests
         Assert.AreEqual(400, OffsetOf<NativeProcessCreateConfig>(nameof(NativeProcessCreateConfig.ImageFileObjectFilter)));
         Assert.AreEqual(520, OffsetOf<NativeProcessCreateConfig>(nameof(NativeProcessCreateConfig.ImageFileObjectType)));
         Assert.AreEqual(
+            840,
+            OffsetOf<NativeProcessCreateConfig>(
+                nameof(NativeProcessCreateConfig.CreatingThreadIncludeInNotification)));
+        Assert.AreEqual(
             944,
             OffsetOf<NativeProcessCreateConfig>(
                 nameof(NativeProcessCreateConfig.CreatingThreadOwningProcessFilter)));
+        Assert.AreEqual(
+            968,
+            OffsetOf<NativeProcessCreateConfig>(
+                nameof(NativeProcessCreateConfig.CreatingThreadOwningProcessIncludeInNotification)));
+        Assert.AreEqual(
+            984,
+            OffsetOf<NativeProcessCreateConfig>(
+                nameof(NativeProcessCreateConfig.CreatingThreadOwningProcessPropertiesCount)));
+        Assert.AreEqual(
+            992,
+            OffsetOf<NativeProcessCreateConfig>(
+                nameof(NativeProcessCreateConfig.CreatingThreadOwningProcessProperties)));
+    }
+
+    [TestMethod]
+    public void ProcessCreateParametersMatchPreview100Abi()
+    {
+        Assert.AreEqual(152, Marshal.SizeOf<NativeProcessCreateParameters>());
+        Assert.AreEqual(0, OffsetOf<NativeProcessCreateParameters>(nameof(NativeProcessCreateParameters.Process)));
+        Assert.AreEqual(
+            144,
+            OffsetOf<NativeProcessCreateParameters>(
+                nameof(NativeProcessCreateParameters.CreatingThreadOwningProcessInfo)));
     }
 
     [TestMethod]

@@ -7,6 +7,13 @@ namespace Shackles.Wesp.Tests;
 [TestClass]
 public sealed class WespActivityDecoderTests
 {
+    // x64 layouts of ESP_PROCESS_CREATE_PARAMETERS and ESP_PROCESS_INFO in the
+    // preview 1.0.0 headers, written independently of the interop structs.
+    private const int ProcessCreateParametersSize = 152;
+    private const int CreatingThreadOwningProcessInfoOffset = 144;
+    private const int ProcessInfoSize = 48;
+    private const int ProcessInfoPropertyQueryOffset = 8;
+
     [TestMethod]
     public void BlockedActivityUsesCurrentProcessIdentityAndKeepsConfiguredRulePath()
     {
@@ -95,6 +102,8 @@ public sealed class WespActivityDecoderTests
         Assert.AreEqual(5128, activity.ProcessId);
         Assert.AreEqual(@"C:\Protected\notes.txt", activity.TargetPath);
         Assert.AreEqual(@"C:\Protected", activity.ConfiguredPath);
+        Assert.IsNull(activity.CreatorProcessName);
+        Assert.IsNull(activity.CreatorProcessId);
     }
 
     [TestMethod]
@@ -103,7 +112,7 @@ public sealed class WespActivityDecoderTests
         using var newProcess = new NativeProcessProperties(
             6200,
             @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
-        using var eventParameters = NativeEventParameters.ForNewProcess(newProcess.Query);
+        using var eventParameters = NativeEventParameters.ForProcessCreate(newProcess.Query);
         var notification = new NativeEventNotificationDataV1
         {
             EventId = 79,
@@ -132,6 +141,120 @@ public sealed class WespActivityDecoderTests
             activity.TargetPath);
         Assert.AreEqual(string.Empty, activity.ConfiguredPath);
         Assert.AreEqual(WespActivityProcessRole.NewProcess, activity.ProcessRole);
+        Assert.IsNull(activity.CreatorProcessName);
+        Assert.IsNull(activity.CreatorProcessId);
+    }
+
+    [TestMethod]
+    public void BlockedChildLaunchNamesTheCreatingThreadsOwningProcess()
+    {
+        using var currentProcess = new NativeProcessProperties(
+            640,
+            @"C:\Windows\System32\csrss.exe");
+        using var child = new NativeProcessProperties(
+            7300,
+            @"C:\Windows\System32\cmd.exe");
+        using var creator = new NativeProcessProperties(
+            4120,
+            @"C:\Program Files\Cursor\Cursor.exe");
+        using var eventParameters = NativeEventParameters.ForProcessCreate(
+            child.Query,
+            creator.Query);
+
+        var activity = DecodeChildLaunch(
+            eventParameters,
+            EspRuleAction.Block,
+            WespActivityKind.Blocked,
+            currentProcess.Query);
+
+        Assert.AreEqual(WespActivityProcessRole.NewProcess, activity.ProcessRole);
+        Assert.AreEqual("cmd.exe", activity.ProcessName);
+        Assert.AreEqual(7300, activity.ProcessId);
+        Assert.AreEqual(@"C:\Windows\System32\cmd.exe", activity.TargetPath);
+        Assert.AreEqual("Cursor.exe", activity.CreatorProcessName);
+        Assert.AreEqual(4120, activity.CreatorProcessId);
+    }
+
+    [TestMethod]
+    public void StartedChildLaunchNamesItsCreator()
+    {
+        using var child = new NativeProcessProperties(
+            7400,
+            @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        using var creator = new NativeProcessProperties(
+            7300,
+            @"C:\Windows\System32\cmd.exe");
+        using var eventParameters = NativeEventParameters.ForProcessCreate(
+            child.Query,
+            creator.Query);
+
+        var activity = DecodeChildLaunch(
+            eventParameters,
+            EspRuleAction.Notify,
+            WespActivityKind.ProcessStarted);
+
+        Assert.AreEqual("powershell.exe", activity.ProcessName);
+        Assert.AreEqual("cmd.exe", activity.CreatorProcessName);
+        Assert.AreEqual(7300, activity.CreatorProcessId);
+    }
+
+    [TestMethod]
+    public void CreatorWithoutReportedPropertiesIsLeftUnset()
+    {
+        using var child = new NativeProcessProperties(
+            7300,
+            @"C:\Windows\System32\cmd.exe");
+        using var eventParameters = NativeEventParameters.ForProcessCreate(
+            child.Query,
+            default(NativePropertyQuery));
+
+        var activity = DecodeChildLaunch(
+            eventParameters,
+            EspRuleAction.Block,
+            WespActivityKind.Blocked);
+
+        Assert.AreEqual("cmd.exe", activity.ProcessName);
+        Assert.IsNull(activity.CreatorProcessName);
+        Assert.IsNull(activity.CreatorProcessId);
+    }
+
+    [TestMethod]
+    public void CreatorWithOnlyAPidKeepsThePidAndAnUnknownName()
+    {
+        using var child = new NativeProcessProperties(
+            7300,
+            @"C:\Windows\System32\cmd.exe");
+        using var creator = new NativeProcessProperties(4120, imagePath: null);
+        using var eventParameters = NativeEventParameters.ForProcessCreate(
+            child.Query,
+            creator.Query);
+
+        var activity = DecodeChildLaunch(
+            eventParameters,
+            EspRuleAction.Block,
+            WespActivityKind.Blocked);
+
+        Assert.AreEqual("Unknown process", activity.CreatorProcessName);
+        Assert.AreEqual(4120, activity.CreatorProcessId);
+    }
+
+    [TestMethod]
+    public void UnvalidatedLayoutNeverReportsACreator()
+    {
+        var header = new NativeEventNotificationDataV1Header
+        {
+            EventId = 82,
+            RuleAction = EspRuleAction.Block
+        };
+        var descriptor = ChildLaunchDescriptor(WespActivityKind.Blocked);
+
+        var activity = WespActivityDecoder.DecodeWithoutProcessDetails(
+            in header,
+            descriptor,
+            DateTimeOffset.UtcNow);
+
+        Assert.IsNull(activity.CreatorProcessName);
+        Assert.IsNull(activity.CreatorProcessId);
     }
 
     [TestMethod]
@@ -341,6 +464,38 @@ public sealed class WespActivityDecoderTests
         Assert.IsNull(activity.ProcessId);
     }
 
+    private static WespActivity DecodeChildLaunch(
+        NativeEventParameters eventParameters,
+        EspRuleAction ruleAction,
+        WespActivityKind activityKind,
+        NativePropertyQuery currentProcessQuery = default)
+    {
+        var notification = new NativeEventNotificationDataV1
+        {
+            EventId = 80,
+            RuleAction = ruleAction,
+            EventType = EspEventType.ProcessCreate,
+            CurrentProcessQuery = currentProcessQuery,
+            EventParameters = eventParameters.Pointer
+        };
+
+        return WespActivityDecoder.Decode(
+            in notification,
+            ChildLaunchDescriptor(activityKind),
+            DateTimeOffset.UtcNow);
+    }
+
+    private static WespRuleActivityDescriptor ChildLaunchDescriptor(WespActivityKind activityKind) =>
+        new(
+            activityKind,
+            WespActivityResourceKind.Process,
+            activityKind == WespActivityKind.Blocked
+                ? "Child application launch blocked"
+                : "Child application started",
+            string.Empty,
+            WespActivityProcessSource.NewProcess,
+            WespActivityTargetSource.NewProcessImage);
+
     private sealed class NativeProcessProperties : IDisposable
     {
         private readonly List<nint> _allocations = [];
@@ -547,13 +702,24 @@ public sealed class WespActivityDecoderTests
 
         internal nint Pointer { get; }
 
-        internal static NativeEventParameters ForNewProcess(NativePropertyQuery query)
+        internal static NativeEventParameters ForProcessCreate(
+            NativePropertyQuery newProcessQuery,
+            NativePropertyQuery? creatorQuery = null)
         {
             var allocations = new List<nint>();
-            var processInfo = Allocate(
-                new NativeProcessInfoIdentity { ProcessQuery = query },
-                allocations);
-            return new NativeEventParameters(processInfo, allocations);
+            var parameters = AllocateZeroed(ProcessCreateParametersSize, allocations);
+            WritePropertyQuery(parameters, ProcessInfoPropertyQueryOffset, newProcessQuery);
+            if (creatorQuery is { } creator)
+            {
+                var owningProcess = AllocateZeroed(ProcessInfoSize, allocations);
+                WritePropertyQuery(owningProcess, ProcessInfoPropertyQueryOffset, creator);
+                Marshal.WriteIntPtr(
+                    parameters,
+                    CreatingThreadOwningProcessInfoOffset,
+                    owningProcess);
+            }
+
+            return new NativeEventParameters(parameters, allocations);
         }
 
         internal static NativeEventParameters ForIoRequestor(
@@ -623,6 +789,21 @@ public sealed class WespActivityDecoderTests
             allocations.Add(pointer);
             Marshal.StructureToPtr(value, pointer, fDeleteOld: false);
             return pointer;
+        }
+
+        private static nint AllocateZeroed(int size, List<nint> allocations)
+        {
+            var pointer = Marshal.AllocHGlobal(size);
+            allocations.Add(pointer);
+            Marshal.Copy(new byte[size], 0, pointer, size);
+            return pointer;
+        }
+
+        // ESP_PROPERTY_QUERY: PropertiesCount at 0, Properties at 8.
+        private static void WritePropertyQuery(nint buffer, int offset, NativePropertyQuery query)
+        {
+            Marshal.WriteInt32(buffer, offset, unchecked((int)query.PropertiesCount));
+            Marshal.WriteIntPtr(buffer, offset + 8, query.Properties);
         }
     }
 }

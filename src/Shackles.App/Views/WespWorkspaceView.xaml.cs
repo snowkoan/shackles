@@ -1142,7 +1142,9 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             targetPath,
             activity.ConfiguredPath ?? string.Empty,
             activity.EventId,
-            activity.ProcessRole);
+            activity.ProcessRole,
+            string.IsNullOrWhiteSpace(activity.CreatorProcessName) ? null : activity.CreatorProcessName,
+            activity.CreatorProcessId);
     }
 
     private void SaveActivityLog_Click(object sender, RoutedEventArgs e)
@@ -1252,7 +1254,7 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         DateTimeOffset exportedAt)
     {
         WriteTsvRow(writer, "Shackles WESP Blocking session activity");
-        WriteTsvRow(writer, "Format version", "2");
+        WriteTsvRow(writer, "Format version", "3");
         WriteTsvRow(
             writer,
             "Exported",
@@ -1295,6 +1297,8 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
             "ProcessRole",
             "ProcessName",
             "ProcessId",
+            "CreatorProcessName",
+            "CreatorProcessId",
             "Target",
             "ConfiguredRule",
             "WespEventId");
@@ -1309,6 +1313,8 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
                 row.ProcessRole.ToString(),
                 row.ProcessName,
                 row.ProcessId?.ToString(CultureInfo.InvariantCulture),
+                row.HasCreator ? row.CreatorProcessName ?? "Unknown process" : null,
+                row.HasCreator ? row.CreatorProcessId?.ToString(CultureInfo.InvariantCulture) : null,
                 row.TargetPath,
                 row.ConfiguredRule,
                 row.EventId == 0
@@ -1934,23 +1940,35 @@ public sealed partial class WespWorkspaceView : UserControl, IDisposable
         string TargetPath,
         string ConfiguredRule,
         ulong EventId,
-        WespActivityProcessRole ProcessRole = WespActivityProcessRole.Actor)
+        WespActivityProcessRole ProcessRole = WespActivityProcessRole.Actor,
+        string? CreatorProcessName = null,
+        int? CreatorProcessId = null)
     {
         public string TimeAndOperation => $"{ObservedAt:HH:mm:ss} · {Operation}";
 
-        // Process-launch rows identify the child being created, not the process
-        // that attempted the launch.
-        public string ProcessLabel => ProcessRole != WespActivityProcessRole.NewProcess
+        public bool HasCreator => ProcessRole == WespActivityProcessRole.NewProcess &&
+                                  (CreatorProcessName is not null || CreatorProcessId is not null);
+
+        // Without a reported creator, a process-launch row can only identify the
+        // child being created, not the process that attempted the launch.
+        public string ProcessLabel => ProcessRole != WespActivityProcessRole.NewProcess || HasCreator
             ? "Process"
-            : Status == "BLOCKED"
-                ? "Blocked child"
-                : "Child process";
+            : ChildLabel;
 
-        public string Process => ProcessId is int processId
-            ? $"{ProcessLabel}: {ProcessName} · PID {processId.ToString(CultureInfo.InvariantCulture)}"
-            : $"{ProcessLabel}: {ProcessName}";
+        private string ChildLabel => Status == "BLOCKED" ? "Blocked child" : "Child process";
 
-        public string Target => $"Target: {TargetPath}";
+        public string Process => HasCreator
+            ? FormatProcess(ProcessLabel, CreatorProcessName ?? "Unknown process", CreatorProcessId)
+            : FormatProcess(ProcessLabel, ProcessName, ProcessId);
+
+        public string Target => HasCreator
+            ? FormatProcess(ChildLabel, TargetPath, ProcessId)
+            : $"Target: {TargetPath}";
+
+        private static string FormatProcess(string label, string name, int? processId) =>
+            processId is int id
+                ? $"{label}: {name} · PID {id.ToString(CultureInfo.InvariantCulture)}"
+                : $"{label}: {name}";
 
         public string Rule => ConfiguredRule;
     }

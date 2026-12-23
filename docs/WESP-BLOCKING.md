@@ -144,10 +144,12 @@ that retail requirement.
    selected processes, root launches, successful child-process creation, and
    operations WESP reports as blocked. File and registry entries show the
    process that attempted the operation, the observed target, and the
-   configured rule when WESP supplies those details. Child-launch entries are
-   labeled **Blocked child** or **Child process** and name the child being
-   created, not the tagged process that started it. Use **Save logs…** to
-   export the retained feed, then select **Close blocking session** when finished.
+   configured rule when WESP supplies those details. Child-launch entries name
+   the process that started the launch and show the child as **Blocked child**
+   or **Child process** on the target line. If WESP does not report the
+   launching process, the entry names only the child, with the same label. Use
+   **Save logs…** to export the retained feed, then select **Close blocking
+   session** when finished.
 
 Before a session is active, **Reset draft** clears the configured rules and
 launch fields without starting anything. After a successful close, the final
@@ -335,8 +337,9 @@ already running.
 
 For an allowed child launch, a process-create rule propagates the same context
 to the new process. A following notification rule confirms that the child
-carries the context and supplies its image name and PID to the session activity
-feed. If WESP cannot establish the tag, a final rule blocks the launch. Rules
+carries the context and supplies its image name and PID, together with those of
+the process that created it, to the session activity feed. If WESP cannot
+establish the tag, a final rule blocks the launch. Rules
 that block configured child image names run before propagation.
 
 Rules, process context, and the asynchronous activity queue use WESP
@@ -344,10 +347,11 @@ client-session lifetime. Closing a session first asks Windows to terminate only
 the root processes launched by Shackles. Processes selected while already
 running are never terminated. Once the launched roots have stopped, Shackles
 removes the rules, closes the activity queue, disconnects, and unregisters the
-client. Before closing the queue, it waits up to two seconds for any activity
-callback that is still running to return. If a launched root remains, or
-live callback state cannot be released safely, Shackles reports **Cleanup
-needed** and retains the remaining session state so cleanup can be retried.
+client. Disconnecting the activity queue waits for any activity callback that is
+still running, so its notification buffers are released only afterward. If a
+launched root remains, or WESP cannot remove the activity queue's state callback
+or disconnect the queue, Shackles reports **Cleanup needed** and retains the
+remaining session state so cleanup can be retried.
 Selected processes stay listed under **Processes using this session** until the
 rules have been removed or the session has closed, because the rules still apply
 to them while cleanup is needed. Other close errors are reported even when the
@@ -373,9 +377,10 @@ retains only a bounded recent list.
 The activity capture status keeps session-wide counts of known losses: reports
 that the queue was full or under memory pressure, notifications that could not
 be decoded, notifications that matched no rule in this session, and
-notification buffers that could not be completed or rearmed. A later status
-change does not clear those counts. Capture is reported as stopped only when no
-notification buffer remains armed.
+notification buffers that could not be completed or rearmed. A buffer whose
+completion or rearm WESP aborts because the session is closing is not counted.
+A later status change does not clear those counts. Capture is reported as
+stopped only when no notification buffer remains armed.
 With a validated notification layout, a blocked entry reports the observed
 file, registry key, or process image separately from the configured rule that
 matched. If a target is absent from the payload, the row says that it is
@@ -384,18 +389,25 @@ identify the containing key rather than the value name, and rename events
 currently identify the current/pre-rename object rather than the destination.
 Notification delivery is diagnostic and is not part of enforcement.
 
-For a child launch, WESP reports the process being created. The pinned interop
-profile does not request the creating process for those notifications, so
-blocked child-launch rows name the blocked child and cannot identify which
-tagged process attempted the launch.
+For a child launch, WESP reports the process being created. Shackles also
+requests the process that owns the creating thread. It does not use the child's
+reported parent, because a creator can choose that parent with
+`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, as Shackles' own root launch does. When
+WESP includes the creating process, the row names it with its PID and lists the
+child on the target line as **Blocked child** or **Child process** with the
+child's PID. When WESP omits it, or reports neither its PID nor its image path,
+the row falls back to naming the child with those labels. A creator reported
+with a PID but no image path is shown as `Unknown process`.
 
 **Save logs…** writes the current retained feed as a UTF-8 tab-separated file.
 It includes the root application, connected WESP client version, a compact
 policy summary, the activity capture status with its loss counts, and stable
 columns for time, status, resource type, operation, process role, process name
-and PID, observed target, configured rule, and WESP event ID. The process role
-is `Actor` for the process that performed the operation and `NewProcess` for the
-child named by a child-launch row. Directly recorded root-launch and
+and PID, creator process name and PID, observed target, configured rule, and
+WESP event ID. The process role is `Actor` for the process that performed the
+operation and `NewProcess` for the child named by a child-launch row. The
+creator columns name the process that started a child launch and are empty for
+other rows and when WESP did not report it. Directly recorded root-launch and
 existing-process rows have no WESP event ID. Fields that begin with `=`, `+`,
 `-`, `@`, a tab, or a carriage return are prefixed with an apostrophe so that
 spreadsheet programs treat them as text. The log is written to a temporary file
@@ -510,8 +522,8 @@ tagged process tree. Important gaps include:
   views that may produce an unexpected normalized identity;
 - renamed or copied aliases of a blocked child executable, because child rules
   match only the configured final image name;
-- the identity of the process that attempted a blocked child launch, which the
-  activity feed does not report;
+- the identity of the process that attempted a child launch when WESP omits the
+  creating thread's owning process from the notification;
 - DLL and other image loads, which are not child-process creation;
 - WESP's File Query Open event, which the tested preview does not make
   blockable;

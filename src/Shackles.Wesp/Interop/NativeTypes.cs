@@ -282,8 +282,16 @@ internal struct NativeProcessCreateConfig
     [FieldOffset(WespAbiV100.ProcessCreateNewProcessProperties)] internal nint NewProcessProperties;
     [FieldOffset(WespAbiV100.ProcessCreateImageFileObjectFilter)] internal nint ImageFileObjectFilter;
     [FieldOffset(WespAbiV100.ProcessCreateImageFileObjectType)] internal int ImageFileObjectType;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadIncludeInNotification)]
+    internal int CreatingThreadIncludeInNotification;
     [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessFilter)]
     internal nint CreatingThreadOwningProcessFilter;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessIncludeInNotification)]
+    internal int CreatingThreadOwningProcessIncludeInNotification;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessPropertiesCount)]
+    internal uint CreatingThreadOwningProcessPropertiesCount;
+    [FieldOffset(WespAbiV100.ProcessCreateCreatingThreadOwningProcessProperties)]
+    internal nint CreatingThreadOwningProcessProperties;
 }
 
 // Every filesystem event used here begins with ESP_IO_OPERATION_CONFIG.
@@ -392,6 +400,14 @@ internal struct NativeEventNotificationDataV1
 internal struct NativeProcessInfoIdentity
 {
     [FieldOffset(WespAbiV100.ProcessInfoPropertyQuery)] internal NativePropertyQuery ProcessQuery;
+}
+
+[StructLayout(LayoutKind.Explicit, Size = WespAbiV100.ProcessCreateParametersSize)]
+internal struct NativeProcessCreateParameters
+{
+    [FieldOffset(0)] internal NativeProcessInfoIdentity Process;
+    [FieldOffset(WespAbiV100.ProcessCreateParametersCreatingThreadOwningProcessInfo)]
+    internal nint CreatingThreadOwningProcessInfo;
 }
 
 [StructLayout(LayoutKind.Explicit, Size = WespAbiV100.IoOperationIdentitySize)]

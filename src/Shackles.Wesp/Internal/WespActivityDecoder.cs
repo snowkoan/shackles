@@ -47,6 +47,9 @@ internal static class WespActivityDecoder
             in notification,
             descriptor,
             identity.ImagePath);
+        var creator = descriptor.ProcessSource == WespActivityProcessSource.NewProcess
+            ? DecodeCreatorIdentity(in notification)
+            : null;
 
         return new WespActivity(
             observedAt,
@@ -59,7 +62,9 @@ internal static class WespActivityDecoder
             identity.ProcessId,
             notification.EventId)
         {
-            ProcessRole = GetProcessRole(descriptor)
+            ProcessRole = GetProcessRole(descriptor),
+            CreatorProcessName = creator?.ProcessName,
+            CreatorProcessId = creator?.ProcessId
         };
     }
 
@@ -251,9 +256,9 @@ internal static class WespActivityDecoder
             if (notification.EventType == EspEventType.ProcessCreate &&
                 notification.EventParameters != 0)
             {
-                var processInfo = Marshal.PtrToStructure<NativeProcessInfoIdentity>(
+                var parameters = Marshal.PtrToStructure<NativeProcessCreateParameters>(
                     notification.EventParameters);
-                return processInfo.ProcessQuery;
+                return parameters.Process.ProcessQuery;
             }
 
             return default;
@@ -277,6 +282,30 @@ internal static class WespActivityDecoder
         }
 
         return notification.CurrentProcessQuery;
+    }
+
+    private static WespProcessIdentity? DecodeCreatorIdentity(
+        in NativeEventNotificationDataV1 notification)
+    {
+        if (notification.EventType != EspEventType.ProcessCreate ||
+            notification.EventParameters == 0)
+        {
+            return null;
+        }
+
+        var parameters = Marshal.PtrToStructure<NativeProcessCreateParameters>(
+            notification.EventParameters);
+        if (parameters.CreatingThreadOwningProcessInfo == 0)
+        {
+            return null;
+        }
+
+        var owningProcess = Marshal.PtrToStructure<NativeProcessInfoIdentity>(
+            parameters.CreatingThreadOwningProcessInfo);
+        var identity = DecodeProcessIdentity(in owningProcess.ProcessQuery);
+        return identity.ProcessId is null && identity.ImagePath is null
+            ? null
+            : identity;
     }
 
     private static string? DecodeUnicodeString(nint value)

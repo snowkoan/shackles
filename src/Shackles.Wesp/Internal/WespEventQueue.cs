@@ -7,13 +7,12 @@ internal sealed class WespEventQueue : IDisposable
 {
     private const int MaximumRetainedActivities = 200;
     private const int MaximumArmedNotifications = 4;
-    private const int CallbackDrainTimeoutMilliseconds = 2_000;
+    private const int HResultOperationAborted = unchecked((int)0x800703E3);
 
     private readonly object _gate = new();
     private readonly Dictionary<Guid, WespRuleActivityDescriptor> _rules = [];
     private readonly List<WespActivity> _activities = [];
     private readonly List<nint> _notifications = [];
-    private readonly WespCallbackTracker _callbacks = new();
     private readonly WespActivityCaptureHealth _health = new();
     private readonly NativeEventQueueNotificationCallback _notificationCallback;
     private readonly NativeEventQueueStateChangeCallback _stateChangeCallback;
@@ -180,15 +179,7 @@ internal sealed class WespEventQueue : IDisposable
             if (context != 0 &&
                 GCHandle.FromIntPtr(context).Target is WespEventQueue instance)
             {
-                instance._callbacks.Enter();
-                try
-                {
-                    instance.HandleNotification(notification);
-                }
-                finally
-                {
-                    instance._callbacks.Exit();
-                }
+                instance.HandleNotification(notification);
             }
         }
         catch
@@ -272,7 +263,7 @@ internal sealed class WespEventQueue : IDisposable
             {
                 shouldRearm = !_closing && completeResult >= 0;
                 queue = _queue;
-                if (completeResult < 0)
+                if (IsBufferLoss(completeResult, _closing))
                 {
                     _health.RecordCompletionFailure();
                 }
@@ -283,9 +274,9 @@ internal sealed class WespEventQueue : IDisposable
                 var armResult = NativeMethods.EspArmEventNotification(
                     queue,
                     notificationPointer);
-                if (armResult < 0)
+                lock (_gate)
                 {
-                    lock (_gate)
+                    if (IsBufferLoss(armResult, _closing))
                     {
                         _health.RecordRearmFailure();
                     }
@@ -301,20 +292,10 @@ internal sealed class WespEventQueue : IDisposable
     {
         try
         {
-            if (context == 0 ||
-                GCHandle.FromIntPtr(context).Target is not WespEventQueue instance)
-            {
-                return;
-            }
-
-            instance._callbacks.Enter();
-            try
+            if (context != 0 &&
+                GCHandle.FromIntPtr(context).Target is WespEventQueue instance)
             {
                 instance.HandleStateChange(state);
-            }
-            finally
-            {
-                instance._callbacks.Exit();
             }
         }
         catch
@@ -420,6 +401,8 @@ internal sealed class WespEventQueue : IDisposable
         var disconnectResult = 0;
         if (_connected && queue != 0)
         {
+            // Disconnect waits for in-flight callbacks, so the buffers and the
+            // callback context may be freed after it returns.
             disconnectResult = NativeMethods.EspDisconnectEventQueue(queue);
         }
 
@@ -440,24 +423,6 @@ internal sealed class WespEventQueue : IDisposable
         }
 
         _connected = false;
-
-        // A callback that read _closing before it was set can still be arming a
-        // notification against this queue. Closing the queue or freeing buffers
-        // under it would hand WESP released memory.
-        if (!_callbacks.WaitForDrain(CallbackDrainTimeoutMilliseconds))
-        {
-            SetCaptureStatus(
-                "WESP activity capture is still finishing a callback; its buffers remain allocated until cleanup is retried or the process exits.");
-            lock (_gate)
-            {
-                _disposeInProgress = false;
-            }
-
-            return new WespException(
-                WespOperation.CloseSession,
-                $"A WESP activity callback was still running after {CallbackDrainTimeoutMilliseconds:N0} ms. " +
-                "Shackles kept the activity queue and its buffers allocated so the callback cannot use released memory. Retry cleanup.");
-        }
 
         var closeResult = 0;
         if (queue != 0)
@@ -509,6 +474,11 @@ internal sealed class WespEventQueue : IDisposable
         SetCaptureStatus("WESP activity capture stopped.");
         return null;
     }
+
+    // WESP aborts a completion or rearm that races with disconnect; that buffer
+    // is being released anyway, so it is not lost capture.
+    internal static bool IsBufferLoss(int hresult, bool closing) =>
+        hresult < 0 && !(closing && hresult == HResultOperationAborted);
 
     private static bool IsExpectedAction(
         EspRuleAction ruleAction,
