@@ -24,6 +24,8 @@ internal sealed class AppContainerSandboxCard : ObservableObject
 
     internal AppContainerSnapshot? Snapshot => _snapshot;
 
+    internal AppContainerSandboxChangedEventArgs? ReportedResourcePolicyCleanup { get; set; }
+
     public string DisplayName
     {
         get
@@ -141,6 +143,13 @@ internal sealed class AppContainerSandboxDraft
 
     internal bool RemovableStorage { get; set; }
 
+    internal string CustomCapabilities { get; set; } = string.Empty;
+
+    internal IReadOnlyList<string> CustomCapabilityNames => CustomCapabilities
+        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     internal ObservableCollection<AppContainerFileGrantDraft> FileGrants { get; } = [];
 
     internal ObservableCollection<AppContainerRegistryGrantDraft> RegistryGrants { get; } = [];
@@ -176,6 +185,7 @@ internal sealed class AppContainerSandboxDraft
         VideosLibrary = false;
         MusicLibrary = false;
         RemovableStorage = false;
+        CustomCapabilities = string.Empty;
         FileGrants.Clear();
         RegistryGrants.Clear();
     }

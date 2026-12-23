@@ -72,10 +72,11 @@ public sealed class BrokeredFileSystemConfiguratorTests
     }
 
     [TestMethod]
-    public void DriveRootDoesNotRequestInheritance()
+    public void SystemDriveRootDoesNotRequestInheritance()
     {
+        var systemDriveRoot = Path.GetPathRoot(Environment.SystemDirectory)!;
         var grant = TrackedAclGrant.From(new FileSystemGrant(
-            @"C:\",
+            systemDriveRoot.ToLowerInvariant(),
             IsDirectory: true,
             FileSystemGrantAccess.ReadExecute));
 
@@ -87,18 +88,24 @@ public sealed class BrokeredFileSystemConfiguratorTests
     }
 
     [TestMethod]
-    public void NonSystemDriveRootRequestsInheritanceLikeMxc()
+    public void OtherDriveRootsAndSystemDriveFoldersRequestInheritanceLikeMxc()
     {
-        var grant = TrackedAclGrant.From(new FileSystemGrant(
-            @"D:\",
-            IsDirectory: true,
-            FileSystemGrantAccess.ReadExecute));
+        var systemDriveRoot = Path.GetPathRoot(Environment.SystemDirectory)!;
+        var otherDriveRoot = char.ToUpperInvariant(systemDriveRoot[0]) == 'C' ? @"D:\" : @"C:\";
 
-        var arguments = BrokeredFileSystemConfigurator.BuildAddArguments(
-            "Shackles.0123456789abcdef0123456789abcdef",
-            grant);
+        foreach (var path in new[] { otherDriveRoot, Path.Combine(systemDriveRoot, "Workspace") })
+        {
+            var grant = TrackedAclGrant.From(new FileSystemGrant(
+                path,
+                IsDirectory: true,
+                FileSystemGrantAccess.ReadExecute));
 
-        CollectionAssert.Contains(arguments, "--containerinherit");
+            var arguments = BrokeredFileSystemConfigurator.BuildAddArguments(
+                "Shackles.0123456789abcdef0123456789abcdef",
+                grant);
+
+            CollectionAssert.Contains(arguments, "--containerinherit", path);
+        }
     }
 
     [TestMethod]

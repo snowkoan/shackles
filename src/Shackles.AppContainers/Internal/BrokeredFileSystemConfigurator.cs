@@ -262,11 +262,15 @@ internal sealed class BrokeredFileSystemConfigurator :
         }
     }
 
-    private static bool IsSystemDriveRoot(string path) =>
-        string.Equals(
-            Path.GetFullPath(path),
-            @"C:\",
-            StringComparison.OrdinalIgnoreCase);
+    internal static bool IsSystemDriveRoot(string path)
+    {
+        var systemDriveRoot = Path.GetPathRoot(Environment.SystemDirectory);
+        return !string.IsNullOrEmpty(systemDriveRoot) &&
+               string.Equals(
+                   Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)),
+                   Path.TrimEndingDirectorySeparator(systemDriveRoot),
+                   StringComparison.OrdinalIgnoreCase);
+    }
 
     private sealed class BoundedProcessOutput
     {

@@ -11,7 +11,9 @@ public sealed class AppContainerSandbox : IDisposable
     private readonly CleanupJournal _journal;
     private readonly IBrokeredFileSystemConfigurator _brokeredFileSystem;
     private readonly Func<string, string?> _deleteProfile;
+    private readonly Func<AppContainerLaunchRequest, IReadOnlyList<string>, TrackedAppContainerProcess> _launchProcess;
     private readonly List<TrackedAclGrant> _aclGrants = [];
+    private readonly List<TrackedAclGrant> _revokedGrantsStillJournaled = [];
     private readonly List<TrackedAclGrant> _brokeredFileSystemGrants = [];
     private readonly List<TrackedAppContainerProcess> _processes = [];
     private bool _brokeredFileSystemPolicyMayExist;
@@ -19,6 +21,7 @@ public sealed class AppContainerSandbox : IDisposable
     private bool _closed;
     private bool _closing;
     private AppContainerCleanupResult? _cleanupResult;
+    private AppContainerSandboxChangedEventArgs? _lastResourcePolicyCleanup;
 
     internal AppContainerSandbox(
         AppContainerIdentity identity,
@@ -26,7 +29,8 @@ public sealed class AppContainerSandbox : IDisposable
         AppContainerSandboxOptions options,
         CleanupJournal journal,
         IBrokeredFileSystemConfigurator brokeredFileSystem,
-        Func<string, string?>? deleteProfile = null)
+        Func<string, string?>? deleteProfile = null,
+        Func<AppContainerLaunchRequest, IReadOnlyList<string>, TrackedAppContainerProcess>? launchProcess = null)
     {
         _identity = identity;
         _capabilitySids = capabilitySids;
@@ -34,6 +38,7 @@ public sealed class AppContainerSandbox : IDisposable
         _journal = journal;
         _brokeredFileSystem = brokeredFileSystem;
         _deleteProfile = deleteProfile ?? AppContainerIdentity.TryDelete;
+        _launchProcess = launchProcess ?? LaunchProcess;
     }
 
     public event EventHandler<AppContainerSandboxChangedEventArgs>? Changed;
@@ -70,6 +75,20 @@ public sealed class AppContainerSandbox : IDisposable
 
     public bool CleanupCompleted => CleanupResult?.Completed == true;
 
+    // The most recent automatic release of ACL and BFS policy while the sandbox
+    // stayed open. Observers that subscribe after launch can read it to report a
+    // release that happened before they subscribed.
+    public AppContainerSandboxChangedEventArgs? LastResourcePolicyCleanup
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _lastResourcePolicyCleanup;
+            }
+        }
+    }
+
     public AppContainerLaunchResult Launch(AppContainerLaunchOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -80,6 +99,7 @@ public sealed class AppContainerSandbox : IDisposable
                 ObjectDisposedException.ThrowIf(_closed || _closing, this);
             }
 
+            var request = AppContainerLauncher.Prepare(options);
             var warnings = new List<string>();
             if (!Options.RestrictChildProcessCreation)
             {
@@ -89,48 +109,38 @@ public sealed class AppContainerSandbox : IDisposable
                     "remain inside the AppContainer but are not owned by it.");
             }
 
-            EnsureConfiguredGrants();
-            AddTargetGrantIfNeeded(options, warnings);
-            if (_brokeredFileSystemPolicyMayExist)
-            {
-                warnings.Add(
-                    "File access uses experimental Brokered File System policy; " +
-                    "Shackles did not add file ACL entries for these rules.");
-                warnings.Add(
-                    "The process token includes the AgenticAppContainer " +
-                    "capability required by bfs.sys.");
-                warnings.AddRange(_brokeredFileSystem.Support.Warnings);
-            }
-
-            var process = AppContainerLauncher.Launch(
-                _identity,
-                _capabilitySids,
-                Options,
-                options,
-                warnings);
-            var added = false;
+            TrackedAppContainerProcess? process = null;
             try
             {
+                EnsureConfiguredGrants();
+                AddTargetGrantIfNeeded(request, warnings);
+                if (_brokeredFileSystemPolicyMayExist)
+                {
+                    warnings.Add(
+                        "File access uses experimental Brokered File System policy; " +
+                        "Shackles did not add file ACL entries for these rules.");
+                    warnings.Add(
+                        "The process token includes the AgenticAppContainer " +
+                        "capability required by bfs.sys.");
+                    warnings.AddRange(_brokeredFileSystem.Support.Warnings);
+                }
+
+                process = _launchProcess(request, warnings);
                 lock (_stateGate)
                 {
                     _processes.Add(process);
-                    added = true;
                 }
 
                 process.StartMonitoring(ProcessExited);
             }
             catch
             {
-                if (added)
+                if (process is not null)
                 {
-                    lock (_stateGate)
-                    {
-                        _processes.Remove(process);
-                    }
+                    DiscardFailedLaunch(process);
                 }
 
-                _ = process.TryTerminate();
-                process.Dispose();
+                ReleaseResourcePolicyAfterFailedLaunch();
                 throw;
             }
 
@@ -335,19 +345,18 @@ public sealed class AppContainerSandbox : IDisposable
     }
 
     private void AddTargetGrantIfNeeded(
-        AppContainerLaunchOptions options,
+        AppContainerLaunchRequest request,
         List<string> warnings)
     {
-        if (!options.IncludeTargetDirectoryGrant)
+        if (!request.IncludeTargetDirectoryGrant)
         {
             return;
         }
 
-        var executable = Path.GetFullPath(options.FileName);
-        var targetDirectory = Path.GetDirectoryName(executable) ??
+        var targetDirectory = Path.GetDirectoryName(request.ExecutablePath) ??
             throw new ArgumentException(
                 "The executable does not have a parent directory.",
-                nameof(options));
+                nameof(request));
         if (IsSystemManagedDirectory(targetDirectory))
         {
             warnings.Add(
@@ -387,6 +396,8 @@ public sealed class AppContainerSandbox : IDisposable
         // SID to revoke.
         _journal.Track(grant);
         _aclGrants.Add(grant);
+        _revokedGrantsStillJournaled.RemoveAll(item =>
+            string.Equals(item.Key, grant.Key, StringComparison.OrdinalIgnoreCase));
         AclGrantManager.Apply(grant, _identity.SidBytes);
     }
 
@@ -421,11 +432,13 @@ public sealed class AppContainerSandbox : IDisposable
             var warning = _brokeredFileSystem.TryClearPolicy(ProfileName);
             if (warning is null)
             {
+                // The rules are gone even if the journal update fails, so a
+                // later launch must add them again.
+                _brokeredFileSystemGrants.Clear();
                 try
                 {
                     _journal.MarkBrokeredFileSystemPolicyCleared();
                     _brokeredFileSystemPolicyMayExist = false;
-                    _brokeredFileSystemGrants.Clear();
                 }
                 catch (Exception exception)
                 {
@@ -454,10 +467,17 @@ public sealed class AppContainerSandbox : IDisposable
                 continue;
             }
 
+            _aclGrants.RemoveAt(index);
+            _revokedGrantsStillJournaled.Add(grant);
+        }
+
+        for (var index = _revokedGrantsStillJournaled.Count - 1; index >= 0; index--)
+        {
+            var grant = _revokedGrantsStillJournaled[index];
             try
             {
                 _journal.Untrack(grant);
-                _aclGrants.RemoveAt(index);
+                _revokedGrantsStillJournaled.RemoveAt(index);
             }
             catch (Exception exception)
             {
@@ -467,7 +487,82 @@ public sealed class AppContainerSandbox : IDisposable
             }
         }
 
-        return canDeleteProfile && _aclGrants.Count == 0;
+        return canDeleteProfile &&
+               _aclGrants.Count == 0 &&
+               _revokedGrantsStillJournaled.Count == 0;
+    }
+
+    private TrackedAppContainerProcess LaunchProcess(
+        AppContainerLaunchRequest request,
+        IReadOnlyList<string> warnings) =>
+        AppContainerLauncher.Launch(
+            _identity,
+            _capabilitySids,
+            Options,
+            request,
+            warnings);
+
+    private void DiscardFailedLaunch(TrackedAppContainerProcess process)
+    {
+        lock (_stateGate)
+        {
+            _processes.Remove(process);
+        }
+
+        try
+        {
+            _ = process.TryTerminate();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // The launch already failed; its original exception is the one to report.
+        }
+
+        process.Dispose();
+    }
+
+    private void ReleaseResourcePolicyAfterFailedLaunch()
+    {
+        lock (_stateGate)
+        {
+            if (_processes.Count != 0)
+            {
+                return;
+            }
+        }
+
+        if (_aclGrants.Count == 0 &&
+            _revokedGrantsStillJournaled.Count == 0 &&
+            !_brokeredFileSystemPolicyMayExist)
+        {
+            return;
+        }
+
+        var warnings = new List<string>();
+        try
+        {
+            _ = ReleaseResourcePolicy(warnings);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            warnings.Add($"Resource cleanup could not complete: {exception.Message}");
+        }
+
+        PublishResourcePolicyCleanup(warnings);
+    }
+
+    private void PublishResourcePolicyCleanup(IReadOnlyList<string> warnings)
+    {
+        var change = new AppContainerSandboxChangedEventArgs(
+            closed: false,
+            resourcePolicyCleanupAttempted: true,
+            warnings.ToArray());
+        lock (_stateGate)
+        {
+            _lastResourcePolicyCleanup = change;
+        }
+
+        RaiseChanged(change);
     }
 
     private static bool IsSystemManagedDirectory(string path)
@@ -512,32 +607,34 @@ public sealed class AppContainerSandbox : IDisposable
             }
 
             process.Dispose();
+            if (!releaseResourcePolicy)
+            {
+                OnChanged(closed: false);
+                return;
+            }
+
             var warnings = new List<string>();
-            if (releaseResourcePolicy)
+            try
             {
                 _ = ReleaseResourcePolicy(warnings);
             }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                warnings.Add($"Resource cleanup could not complete: {exception.Message}");
+            }
 
-            OnChanged(
-                closed: false,
-                resourcePolicyCleanupAttempted: releaseResourcePolicy,
-                warnings);
+            PublishResourcePolicyCleanup(warnings);
         }
     }
 
-    private void OnChanged(
-        bool closed,
-        bool resourcePolicyCleanupAttempted = false,
-        IReadOnlyList<string>? cleanupWarnings = null)
+    private void OnChanged(bool closed) =>
+        RaiseChanged(new AppContainerSandboxChangedEventArgs(closed));
+
+    private void RaiseChanged(AppContainerSandboxChangedEventArgs change)
     {
         try
         {
-            Changed?.Invoke(
-                this,
-                new AppContainerSandboxChangedEventArgs(
-                    closed,
-                    resourcePolicyCleanupAttempted,
-                    cleanupWarnings ?? Array.Empty<string>()));
+            Changed?.Invoke(this, change);
         }
         catch
         {

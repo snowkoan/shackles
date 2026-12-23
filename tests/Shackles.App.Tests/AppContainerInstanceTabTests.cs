@@ -2,6 +2,8 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
 using Shackles.App.Controls;
 using Shackles.App.Models;
 using Shackles.App.Views;
@@ -331,18 +333,195 @@ public sealed class AppContainerInstanceTabTests
         });
     }
 
+    [TestMethod]
+    public async Task CleanupThatFinishedBeforeTheViewSubscribedIsReportedOnce()
+    {
+        var reports = new List<IReadOnlyList<string>>();
+        await Run(async fixture =>
+        {
+            var executable = Path.Combine(fixture.JournalDirectory, "tool.exe");
+            File.WriteAllText(executable, string.Empty);
+            var identity = new AppContainerIdentity($"Shackles.{Guid.NewGuid():N}", "S-1-15-2-1", []);
+            var sandbox = new AppContainerSandbox(identity, [], new AppContainerSandboxOptions
+            {
+                DisplayName = "Early exit",
+                FileSystemPolicyBackend = AppContainerFileSystemPolicyBackend.BrokeredFileSystem
+            }, CleanupJournal.Create(fixture.JournalDirectory, identity, "Early exit",
+                AppContainerFileSystemPolicyBackend.BrokeredFileSystem),
+                new FakeBfs { ClearWarning = "Simulated BFS cleanup failure." }, _ => null,
+                (_, _) => throw new InvalidOperationException("Simulated launch failure."));
+            fixture.Manager.TrackSandbox(sandbox);
+            var launch = new AppContainerLaunchOptions(executable);
+            Assert.ThrowsExactly<InvalidOperationException>(() => sandbox.Launch(launch));
+            var card = fixture.AddDraft("Early exit");
+            fixture.Tabs.SelectedItem = card;
+
+            fixture.View.AttachCreatedSandbox(card, sandbox);
+            fixture.View.ReportMissedResourcePolicyCleanup(card);
+            Assert.HasCount(1, reports, "A release that finished before subscription must still be reported.");
+
+            Assert.ThrowsExactly<InvalidOperationException>(() => sandbox.Launch(launch));
+            fixture.View.ReportMissedResourcePolicyCleanup(card);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            fixture.View.ReportMissedResourcePolicyCleanup(card);
+
+            Assert.HasCount(2, reports, "The event and the direct check must not report the same release twice.");
+            Assert.IsTrue(reports.All(warnings => warnings.Single() == "Simulated BFS cleanup failure."));
+        }, reportIdleCleanupWarnings: reports.Add);
+    }
+
+    [TestMethod]
+    public async Task FileGrantPathsAreUnquotedTrimmedAndDeduplicated()
+    {
+        await Run(fixture =>
+        {
+            var card = fixture.AddDraft("Draft");
+            fixture.Tabs.SelectedItem = card;
+            var folder = Directory.CreateDirectory(Path.Combine(fixture.JournalDirectory, "granted")).FullName;
+            var pathBox = Control<TextBox>(fixture.View, "FileSystemPathTextBox");
+            var add = FindButton(fixture.View, "_Add path");
+
+            pathBox.Text = $" \"{folder}{Path.DirectorySeparatorChar}\" ";
+            Click(add);
+            pathBox.Text = folder;
+            Click(add);
+
+            Assert.AreEqual(folder, card.Draft.FileGrants.Single().Path);
+            StringAssert.Contains(Control<TextBlock>(fixture.View, "WorkspaceNoticeText").Text, "already");
+            return Task.CompletedTask;
+        });
+    }
+
+    [TestMethod]
+    public async Task RegistryGrantPathsAreValidatedCanonicalizedAndDeduplicated()
+    {
+        await Run(fixture =>
+        {
+            var card = fixture.AddDraft("Draft");
+            fixture.Tabs.SelectedItem = card;
+            var keyBox = Control<TextBox>(fixture.View, "RegistryKeyTextBox");
+            var notice = Control<TextBlock>(fixture.View, "WorkspaceNoticeText");
+            var add = FindButton(fixture.View, "_Add key");
+
+            keyBox.Text = @"Computer\HKEY_CURRENT_USER\Software\";
+            Click(add);
+            Assert.AreEqual(@"HKEY_CURRENT_USER\Software", card.Draft.RegistryGrants.Single().Path);
+
+            keyBox.Text = @"hkcu\Software";
+            Click(add);
+            StringAssert.Contains(notice.Text, "already");
+
+            keyBox.Text = $@"HKCU\Software\Shackles.Tests.Missing.{Guid.NewGuid():N}";
+            Click(add);
+            StringAssert.Contains(notice.Text, "does not exist");
+
+            keyBox.Text = "HKCU";
+            Click(add);
+            StringAssert.Contains(notice.Text, "cannot be granted");
+
+            Assert.HasCount(1, card.Draft.RegistryGrants);
+            return Task.CompletedTask;
+        });
+    }
+
+    [TestMethod]
+    public void LaunchOptionsUseUnquotedPaths()
+    {
+        var draft = new AppContainerSandboxDraft
+        {
+            ExecutablePath = " \"C:\\Tools\\app.exe\" ",
+            WorkingDirectory = "\"C:\\Work\""
+        };
+
+        var options = AppContainerWorkspaceView.BuildLaunchOptions(draft);
+        Assert.AreEqual(@"C:\Tools\app.exe", options.FileName);
+        Assert.AreEqual(@"C:\Work", options.WorkingDirectory);
+
+        draft.WorkingDirectory = "\"\"";
+        Assert.IsNull(AppContainerWorkspaceView.BuildLaunchOptions(draft).WorkingDirectory);
+    }
+
+    [TestMethod]
+    public async Task CloseAllWarningsNameTheSandboxWithoutTheWorkspacePrefix()
+    {
+        await Run(async fixture =>
+        {
+            fixture.AddActive("Retained sandbox", _ => "Profile is temporarily busy.");
+
+            var warnings = await fixture.View.CloseAllAsync();
+
+            Assert.IsNotEmpty(warnings);
+            Assert.IsTrue(warnings.All(warning => warning.StartsWith("Sandbox 'Retained sandbox': ", StringComparison.Ordinal)),
+                string.Join(Environment.NewLine, warnings));
+        });
+    }
+
+    [TestMethod]
+    public async Task CustomCapabilitiesAreValidatedAndAddedToTheSandboxOptions()
+    {
+        await Run(fixture =>
+        {
+            var card = fixture.AddDraft("Draft");
+            fixture.Tabs.SelectedItem = card;
+            Control<CheckBox>(fixture.View, "PicturesLibraryCheckBox").IsChecked = true;
+            var custom = Control<TextBox>(fixture.View, "CustomCapabilitiesTextBox");
+
+            custom.Text = " documentsLibrary \r\n\r\npicturesLibrary\r\nDocumentsLibrary";
+
+            CollectionAssert.AreEqual(ExpectedCapabilities,
+                AppContainerWorkspaceView.BuildSandboxOptions(card.Draft).CapabilityNames.ToArray());
+            Assert.AreEqual("1 curated, 2 custom", Control<TextBlock>(fixture.View, "CapabilitiesSummaryText").Text);
+
+            custom.Text = "documentsLibrary\r\nnot a capability";
+            Click(Control<Button>(fixture.View, "CreateAndLaunchButton"));
+
+            StringAssert.Contains(Control<TextBlock>(fixture.View, "WorkspaceNoticeText").Text,
+                "'not a capability' is not a valid capability name");
+            Assert.AreSame(Control<TabItem>(fixture.View, "CapabilitiesTab"),
+                Control<TabControl>(fixture.View, "SharedAccessTabs").SelectedItem);
+            Assert.IsEmpty(fixture.Manager.Sandboxes);
+            return Task.CompletedTask;
+        });
+    }
+
+    private static readonly string[] ExpectedCapabilities = ["picturesLibrary", "documentsLibrary"];
+
     private static Task Run(
         Func<WorkspaceFixture, Task> action,
         Func<string, MessageBoxImage, bool>? confirmSandboxClose = null,
-        Action<IReadOnlyList<string>>? reportCleanupWarnings = null) =>
+        Action<IReadOnlyList<string>>? reportCleanupWarnings = null,
+        Action<IReadOnlyList<string>>? reportIdleCleanupWarnings = null) =>
         SandboxWorkspaceLifecycleTests.OnUi(async () =>
         {
-            using var fixture = new WorkspaceFixture(confirmSandboxClose, reportCleanupWarnings);
+            using var fixture = new WorkspaceFixture(confirmSandboxClose, reportCleanupWarnings, reportIdleCleanupWarnings);
             await fixture.View.InitializeAsync();
             await action(fixture);
         });
 
     private static T Control<T>(AppContainerWorkspaceView view, string name) where T : class => (T)view.FindName(name);
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static Button FindButton(DependencyObject root, string content) =>
+        FindButtonOrNull(root, content) ?? throw new AssertFailedException($"No '{content}' button was found.");
+
+    private static Button? FindButtonOrNull(DependencyObject parent, string content)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(parent).OfType<DependencyObject>())
+        {
+            if (child is Button { Content: string text } button && text == content)
+            {
+                return button;
+            }
+
+            if (FindButtonOrNull(child, content) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
 
     private sealed class WorkspaceFixture : IDisposable
     {
@@ -351,14 +530,18 @@ public sealed class AppContainerInstanceTabTests
 
         internal WorkspaceFixture(
             Func<string, MessageBoxImage, bool>? confirmSandboxClose,
-            Action<IReadOnlyList<string>>? reportCleanupWarnings)
+            Action<IReadOnlyList<string>>? reportCleanupWarnings,
+            Action<IReadOnlyList<string>>? reportIdleCleanupWarnings)
         {
             Manager = new AppContainerManager(_directory, _bfs);
             View = new AppContainerWorkspaceView(() => Manager,
-                confirmSandboxClose ?? ((_, _) => true), reportCleanupWarnings ?? (_ => { }));
+                confirmSandboxClose ?? ((_, _) => true), reportCleanupWarnings ?? (_ => { }),
+                reportIdleCleanupWarnings ?? (_ => { }));
             Tabs = Control<InstanceTabStrip>(View, "SandboxList");
             Cards = (ObservableCollection<AppContainerSandboxCard>)Tabs.ItemsSource;
         }
+
+        internal string JournalDirectory => _directory;
 
         internal AppContainerManager Manager { get; }
         internal AppContainerWorkspaceView View { get; }
@@ -406,7 +589,8 @@ public sealed class AppContainerInstanceTabTests
     {
         public BrokeredFileSystemSupport Support { get; } = new(BrokeredFileSystemAvailability.Available,
             "Fake policy backend", new Version(10, 0), null, null, false, []);
+        internal string? ClearWarning { get; init; }
         public void AddPolicy(string appContainerName, TrackedAclGrant grant) { }
-        public string? TryClearPolicy(string appContainerName) => null;
+        public string? TryClearPolicy(string appContainerName) => ClearWarning;
     }
 }

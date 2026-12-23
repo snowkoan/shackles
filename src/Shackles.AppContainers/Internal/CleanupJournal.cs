@@ -1,7 +1,5 @@
 using System.Diagnostics;
-using System.Security.Principal;
 using System.Text.Json;
-using Shackles.AppContainers.Interop;
 
 namespace Shackles.AppContainers.Internal;
 
@@ -30,6 +28,10 @@ internal sealed class CleanupJournal
 {
     private const int PersistMoveAttemptCount = 5;
     private const int PersistMoveRetryDelayMilliseconds = 20;
+
+    // A live writer replaces its temporary file within milliseconds; anything
+    // older was left by a process that stopped between write and rename.
+    private static readonly TimeSpan StaleTemporaryFileAge = TimeSpan.FromMinutes(1);
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -165,14 +167,17 @@ internal sealed class CleanupJournal
 
     internal static AppContainerRecoveryResult RecoverStale(
         string directory,
-        IBrokeredFileSystemConfigurator brokeredFileSystem)
+        IBrokeredFileSystemConfigurator brokeredFileSystem,
+        Func<string, string?>? deleteProfile = null)
     {
         ArgumentNullException.ThrowIfNull(brokeredFileSystem);
+        deleteProfile ??= AppContainerIdentity.TryDelete;
         if (!Directory.Exists(directory))
         {
             return new AppContainerRecoveryResult(0, Array.Empty<string>());
         }
 
+        RemoveStaleTemporaryFiles(directory);
         var recovered = 0;
         var warnings = new List<string>();
         foreach (var path in Directory.EnumerateFiles(directory, "Shackles.*.json"))
@@ -234,19 +239,38 @@ internal sealed class CleanupJournal
                 }
             }
 
+            var remainingGrants = new List<TrackedAclGrant>();
             foreach (var grant in record.Grants.AsEnumerable().Reverse())
             {
                 var warning = AclGrantManager.TryRevoke(grant, sidBytes);
                 if (warning is not null)
                 {
                     cleanupWarnings.Add(warning);
+                    remainingGrants.Insert(0, grant);
+                }
+            }
+
+            if (remainingGrants.Count != 0)
+            {
+                canDeleteProfile = false;
+                if (remainingGrants.Count != record.Grants.Count)
+                {
+                    try
+                    {
+                        record = record with { Grants = remainingGrants };
+                        PersistRecord(path, record);
+                    }
+                    catch (Exception exception) when (
+                        exception is IOException or UnauthorizedAccessException)
+                    {
+                        // The journal still lists the revoked grants; revoking them again is harmless.
+                    }
                 }
             }
 
             if (canDeleteProfile)
             {
-                var profileWarning = AppContainerIdentity.TryDelete(
-                    record.ProfileName);
+                var profileWarning = deleteProfile(record.ProfileName);
                 if (profileWarning is not null)
                 {
                     cleanupWarnings.Add(profileWarning);
@@ -256,7 +280,7 @@ internal sealed class CleanupJournal
             {
                 cleanupWarnings.Add(
                     $"The AppContainer profile '{record.ProfileName}' was retained " +
-                    "so Brokered File System cleanup can be retried.");
+                    "so cleanup can be retried.");
             }
 
             if (cleanupWarnings.Count == 0)
@@ -300,9 +324,17 @@ internal sealed class CleanupJournal
         var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(
-                temporaryPath,
-                JsonSerializer.Serialize(record, SerializerOptions));
+            using (var stream = new FileStream(
+                       temporaryPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, record, SerializerOptions);
+                // The rename must not become durable before the content it publishes.
+                stream.Flush(flushToDisk: true);
+            }
+
             for (var attempt = 1; ; attempt++)
             {
                 try
@@ -330,6 +362,26 @@ internal sealed class CleanupJournal
         }
     }
 
+    private static void RemoveStaleTemporaryFiles(string directory)
+    {
+        foreach (var temporaryPath in Directory.EnumerateFiles(directory, "Shackles.*.tmp"))
+        {
+            try
+            {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(temporaryPath) >=
+                    StaleTemporaryFileAge)
+                {
+                    File.Delete(temporaryPath);
+                }
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException)
+            {
+                // A leftover temporary file never replaces a journal, so it can wait for the next run.
+            }
+        }
+    }
+
     private static bool IsSafeRecord(
         CleanupJournalRecord record,
         string path,
@@ -344,6 +396,16 @@ internal sealed class CleanupJournal
             record.Grants is null)
         {
             error = "required cleanup fields are missing or unsupported";
+            return false;
+        }
+
+        if (record.Grants.Any(grant =>
+                grant is null ||
+                !Enum.IsDefined(grant.Kind) ||
+                string.IsNullOrWhiteSpace(grant.Target) ||
+                grant.Target.Contains('\0', StringComparison.Ordinal)))
+        {
+            error = "a tracked grant entry is empty or malformed";
             return false;
         }
 
@@ -375,30 +437,22 @@ internal sealed class CleanupJournal
             return false;
         }
 
-        var result = NativeMethods.DeriveAppContainerSidFromAppContainerName(record.ProfileName, out var rawSid);
-        if (result < 0 || rawSid == 0)
+        var derived = AppContainerIdentity.TryDeriveSid(record.ProfileName, out var result);
+        if (derived is null)
         {
             error = $"Windows could not derive the journal profile SID (HRESULT 0x{result:X8})";
             return false;
         }
 
-        try
+        if (!string.Equals(derived.Value, record.Sid, StringComparison.Ordinal))
         {
-            var derived = new SecurityIdentifier(rawSid);
-            if (!string.Equals(derived.Value, record.Sid, StringComparison.Ordinal))
-            {
-                error = "the stored SID does not match the generated profile name";
-                return false;
-            }
+            error = "the stored SID does not match the generated profile name";
+            return false;
+        }
 
-            sidBytes = new byte[derived.BinaryLength];
-            derived.GetBinaryForm(sidBytes, 0);
-            return true;
-        }
-        finally
-        {
-            _ = NativeMethods.FreeSid(rawSid);
-        }
+        sidBytes = new byte[derived.BinaryLength];
+        derived.GetBinaryForm(sidBytes, 0);
+        return true;
     }
 
     private static bool IsOwnerStillRunning(int processId, long expectedCreationTime)

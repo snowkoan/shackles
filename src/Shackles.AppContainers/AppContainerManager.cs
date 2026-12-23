@@ -62,7 +62,7 @@ public sealed class AppContainerManager : IDisposable
         ArgumentNullException.ThrowIfNull(launchOptions);
         ThrowIfDisposed();
 
-        var normalizedOptions = NormalizeOptions(sandboxOptions, out var grants);
+        var normalizedOptions = NormalizeOptions(sandboxOptions);
         if (normalizedOptions.FileSystemPolicyBackend ==
                 AppContainerFileSystemPolicyBackend.BrokeredFileSystem &&
             !BrokeredFileSystemSupport.IsAvailable)
@@ -72,31 +72,19 @@ public sealed class AppContainerManager : IDisposable
                 BrokeredFileSystemSupport.Summary);
         }
 
+        _ = AppContainerLauncher.Prepare(launchOptions);
         var capabilitySids = CapabilitySidResolver.Resolve(
             BuildEffectiveCapabilityNames(normalizedOptions));
-        var identity =
-            AppContainerIdentity.Create(normalizedOptions.DisplayName);
-        CleanupJournal? journal = null;
+        var (identity, journal) = CreateJournaledProfile(normalizedOptions);
         AppContainerSandbox? sandbox = null;
         try
         {
-            journal = CleanupJournal.Create(
-                _journalDirectory,
-                identity,
-                normalizedOptions.DisplayName,
-                normalizedOptions.FileSystemPolicyBackend);
             sandbox = new AppContainerSandbox(
                 identity,
                 capabilitySids,
                 normalizedOptions,
                 journal,
                 _brokeredFileSystem);
-            journal = null;
-
-            foreach (var grant in grants)
-            {
-                sandbox.AddInitialGrant(grant);
-            }
 
             var launch = sandbox.Launch(launchOptions);
             if (!sandbox.IsClosed)
@@ -119,29 +107,85 @@ public sealed class AppContainerManager : IDisposable
                 var cleanup = sandbox.Close();
                 if (!cleanup.Completed)
                 {
-                    throw new AppContainerException(
-                        exception is AppContainerException appContainerException
-                            ? appContainerException.Operation
-                            : AppContainerOperation.CreateProcess,
-                        exception.Message +
-                        " Cleanup was also incomplete: " +
-                        string.Join(" ", cleanup.Warnings),
-                        exception is AppContainerException native
-                            ? native.NativeErrorCode
-                            : null,
-                        exception);
+                    throw CreateIncompleteCleanupException(exception, cleanup);
                 }
             }
-            else
+            else if (AppContainerIdentity.TryDelete(identity.ProfileName) is null)
             {
-                _ = AppContainerIdentity.TryDelete(identity.ProfileName);
-                if (journal is not null)
-                {
-                    journal.Delete();
-                }
+                DeleteUnusedJournal(journal);
             }
 
             throw;
+        }
+    }
+
+    // Succeeds only when the key exists below a supported root and Shackles can
+    // change its ACL; returns the grant with the canonical key path.
+    public static RegistryGrant ValidateRegistryGrant(RegistryGrant grant)
+    {
+        var normalized = AclGrantManager.Normalize(grant);
+        return grant with { KeyPath = normalized.Target };
+    }
+
+    internal static AppContainerException CreateIncompleteCleanupException(
+        Exception exception,
+        AppContainerCleanupResult cleanup)
+    {
+        var appContainerException = exception as AppContainerException;
+        return new AppContainerException(
+            appContainerException?.Operation ?? AppContainerOperation.CreateProcess,
+            (appContainerException?.Detail ?? exception.Message) +
+            " Cleanup was also incomplete: " +
+            string.Join(" ", cleanup.Warnings),
+            appContainerException?.NativeErrorCode,
+            exception);
+    }
+
+    private (AppContainerIdentity Identity, CleanupJournal Journal) CreateJournaledProfile(
+        AppContainerSandboxOptions options)
+    {
+        for (var attempt = 0; attempt < AppContainerIdentity.MaximumNameAttempts; attempt++)
+        {
+            // The journal must exist before the profile so that a crash between
+            // the two steps leaves recovery a record of the profile to delete.
+            var identity = AppContainerIdentity.Derive(AppContainerIdentity.NewProfileName());
+            var journal = CleanupJournal.Create(
+                _journalDirectory,
+                identity,
+                options.DisplayName,
+                options.FileSystemPolicyBackend);
+            bool created;
+            try
+            {
+                created = AppContainerIdentity.TryCreateProfile(identity, options.DisplayName);
+            }
+            catch
+            {
+                DeleteUnusedJournal(journal);
+                throw;
+            }
+
+            if (created)
+            {
+                return (identity, journal);
+            }
+
+            DeleteUnusedJournal(journal);
+        }
+
+        throw AppContainerIdentity.UniqueNameUnavailable();
+    }
+
+    private static void DeleteUnusedJournal(CleanupJournal journal)
+    {
+        try
+        {
+            journal.Delete();
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException)
+        {
+            // Startup recovery removes a journal whose profile was never created.
         }
     }
 
@@ -192,8 +236,7 @@ public sealed class AppContainerManager : IDisposable
     }
 
     private static AppContainerSandboxOptions NormalizeOptions(
-        AppContainerSandboxOptions options,
-        out IReadOnlyList<TrackedAclGrant> grants)
+        AppContainerSandboxOptions options)
     {
         var displayName = options.DisplayName?.Trim();
         if (string.IsNullOrWhiteSpace(displayName))
@@ -230,10 +273,20 @@ public sealed class AppContainerManager : IDisposable
         var normalizedGrants = options.FileSystemGrants
             .Select(AclGrantManager.Normalize)
             .Concat(options.RegistryGrants.Select(AclGrantManager.Normalize))
-            .GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.Last())
             .ToArray();
-        grants = normalizedGrants;
+        var duplicate = normalizedGrants
+            .GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Skip(1).Any());
+        if (duplicate is not null)
+        {
+            var target = duplicate.First();
+            throw new ArgumentException(
+                target.Kind == TrackedGrantKind.FileSystem
+                    ? $"The path '{target.Target}' has more than one file-system grant. Keep one grant per path."
+                    : $"The registry key '{target.Target}' has more than one grant for the {target.RegistryView} view. Keep one grant per key and view.",
+                nameof(options));
+        }
+
         return options with
         {
             DisplayName = displayName,

@@ -13,10 +13,12 @@ namespace Shackles.App.Views;
 
 public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
 {
+    private const int MaximumCapabilityNameLength = 256;
     private readonly ObservableCollection<AppContainerSandboxCard> _cards = [];
     private readonly Func<AppContainerManager> _managerFactory;
     private readonly Func<string, MessageBoxImage, bool> _confirmSandboxClose;
     private readonly Action<IReadOnlyList<string>> _reportCleanupWarnings;
+    private readonly Action<IReadOnlyList<string>> _reportIdleCleanupWarnings;
     private AppContainerManager? _manager;
     private Task? _initializationTask;
     private AppContainerSandboxCard? _loadedCard;
@@ -32,7 +34,8 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
     internal AppContainerWorkspaceView(
         Func<AppContainerManager> managerFactory,
         Func<string, MessageBoxImage, bool>? confirmSandboxClose = null,
-        Action<IReadOnlyList<string>>? reportCleanupWarnings = null)
+        Action<IReadOnlyList<string>>? reportCleanupWarnings = null,
+        Action<IReadOnlyList<string>>? reportIdleCleanupWarnings = null)
     {
         ArgumentNullException.ThrowIfNull(managerFactory);
         _managerFactory = managerFactory;
@@ -42,6 +45,9 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         _reportCleanupWarnings = reportCleanupWarnings ?? (warnings => MessageBox.Show(
             Window.GetWindow(this), string.Join(Environment.NewLine + Environment.NewLine, warnings),
             "Sandbox closed with incomplete cleanup", MessageBoxButton.OK, MessageBoxImage.Warning));
+        _reportIdleCleanupWarnings = reportIdleCleanupWarnings ?? (warnings => MessageBox.Show(
+            Window.GetWindow(this), string.Join(Environment.NewLine + Environment.NewLine, warnings),
+            "Automatic sandbox cleanup was incomplete", MessageBoxButton.OK, MessageBoxImage.Warning));
         InitializeComponent();
         SandboxList.ItemsSource = _cards;
         BrokeredFileSystemRadio.IsEnabled = false;
@@ -225,6 +231,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             VideosLibraryCheckBox.IsChecked = draft.VideosLibrary;
             MusicLibraryCheckBox.IsChecked = draft.MusicLibrary;
             RemovableStorageCheckBox.IsChecked = draft.RemovableStorage;
+            CustomCapabilitiesTextBox.Text = draft.CustomCapabilities;
             FileSystemPathTextBox.Clear();
             FileSystemAccessComboBox.SelectedIndex = 0;
             FileGrantList.ItemsSource = draft.FileGrants;
@@ -290,6 +297,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         draft.VideosLibrary = VideosLibraryCheckBox.IsChecked == true;
         draft.MusicLibrary = MusicLibraryCheckBox.IsChecked == true;
         draft.RemovableStorage = RemovableStorageCheckBox.IsChecked == true;
+        draft.CustomCapabilities = CustomCapabilitiesTextBox.Text;
     }
 
     private void RefreshPreview()
@@ -340,9 +348,21 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         CredentialsSummaryText.Text = draft.NetworkCredentials
             ? "Windows credentials allowed on network resources"
             : "Not available to sandbox members";
-        CapabilitiesSummaryText.Text = draft.CuratedCapabilityCount == 0
+        var capabilityParts = new List<string>();
+        if (draft.CuratedCapabilityCount > 0)
+        {
+            capabilityParts.Add($"{draft.CuratedCapabilityCount} curated");
+        }
+
+        var customCapabilityCount = draft.CustomCapabilityNames.Count;
+        if (customCapabilityCount > 0)
+        {
+            capabilityParts.Add($"{customCapabilityCount} custom");
+        }
+
+        CapabilitiesSummaryText.Text = capabilityParts.Count == 0
             ? "None"
-            : $"{draft.CuratedCapabilityCount} curated";
+            : string.Join(", ", capabilityParts);
 
         var snapshot = _loadedCard.Snapshot;
         var fileSystemBackend = snapshot?.Options.FileSystemPolicyBackend ??
@@ -525,7 +545,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             return;
         }
 
-        var path = FileSystemPathTextBox.Text.Trim();
+        var path = PathInput.Clean(FileSystemPathTextBox.Text);
         if (path.Length == 0)
         {
             ShowNotice("Enter an existing file or folder path.");
@@ -536,7 +556,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(path);
+            fullPath = PathInput.NormalizeFullPath(path);
         }
         catch (Exception exception)
         {
@@ -600,7 +620,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             return;
         }
 
-        var path = RegistryKeyTextBox.Text.Trim().TrimEnd(Path.DirectorySeparatorChar);
+        var path = PathInput.Clean(RegistryKeyTextBox.Text);
         if (path.Length == 0)
         {
             ShowNotice(
@@ -609,12 +629,33 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             return;
         }
 
+        var accessIndex = Math.Max(0, RegistryAccessComboBox.SelectedIndex);
+        var viewIndex = Math.Max(0, RegistryViewComboBox.SelectedIndex);
+        string canonicalPath;
+        try
+        {
+            canonicalPath = AppContainerManager.ValidateRegistryGrant(
+                BuildRegistryGrant(path, accessIndex, viewIndex)).KeyPath;
+        }
+        catch (AppContainerException exception) when (exception.NativeErrorCode == 2)
+        {
+            ShowNotice("That registry key does not exist in the selected registry view.");
+            RegistryKeyTextBox.Focus();
+            return;
+        }
+        catch (Exception exception) when (exception is ArgumentException or AppContainerException)
+        {
+            ShowNotice($"That registry key cannot be granted: {exception.Message}");
+            RegistryKeyTextBox.Focus();
+            return;
+        }
+
         if (_loadedCard.Draft.RegistryGrants.Any(item =>
                 string.Equals(
                     item.Path,
-                    path,
+                    canonicalPath,
                     StringComparison.OrdinalIgnoreCase) &&
-                item.ViewIndex == RegistryViewComboBox.SelectedIndex))
+                item.ViewIndex == viewIndex))
         {
             ShowNotice("That registry key and view are already in this draft.");
             return;
@@ -622,9 +663,9 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
 
         _loadedCard.Draft.RegistryGrants.Add(
             new AppContainerRegistryGrantDraft(
-                path,
-                Math.Max(0, RegistryAccessComboBox.SelectedIndex),
-                Math.Max(0, RegistryViewComboBox.SelectedIndex)));
+                canonicalPath,
+                accessIndex,
+                viewIndex));
         RegistryKeyTextBox.Clear();
         RefreshPreview();
         ShowNotice(
@@ -697,8 +738,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
                         sandboxOptions,
                         launchOptions)).ConfigureAwait(true);
                 launch = creation.FirstLaunch;
-                card.Attach(creation.Sandbox);
-                creation.Sandbox.Changed += SandboxChanged;
+                AttachCreatedSandbox(card, creation.Sandbox);
             }
             else
             {
@@ -714,6 +754,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
                 ShowNotice(
                     $"Launched PID {launch.ProcessId} in sandbox {card.Sandbox!.Sid}." +
                     (launch.Warnings.Count > 0 ? " " + string.Join(" ", launch.Warnings) : string.Empty));
+                ReportMissedResourcePolicyCleanup(card);
             }
         }
         catch (Exception exception)
@@ -840,6 +881,11 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             card.Refresh();
+            if (ReferenceEquals(_loadedCard, card))
+            {
+                LoadSelectedCard();
+            }
+
             ShowNotice($"Sandbox cleanup could not finish. Retry cleanup: {exception.Message}");
         }
         finally
@@ -893,6 +939,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             capabilities.Add("removableStorage");
         }
 
+        capabilities.AddRange(draft.CustomCapabilityNames);
         return new AppContainerSandboxOptions
         {
             DisplayName = draft.Name.Trim(),
@@ -902,7 +949,9 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             FileSystemPolicyBackend = draft.FileSystemPolicyBackend,
             RestrictChildProcessCreation = !draft.AllowChildren,
             UseMinimalEnvironment = draft.UseMinimalEnvironment,
-            CapabilityNames = capabilities,
+            CapabilityNames = capabilities
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray(),
             FileSystemGrants = draft.FileGrants
                 .Select(grant => new FileSystemGrant(
                     grant.Path,
@@ -912,31 +961,40 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
                         : FileSystemGrantAccess.ReadWriteDelete))
                 .ToArray(),
             RegistryGrants = draft.RegistryGrants
-                .Select(grant => new RegistryGrant(
-                    grant.Path,
-                    grant.AccessIndex == 0
-                        ? RegistryGrantAccess.Read
-                        : RegistryGrantAccess.ReadWrite,
-                    grant.ViewIndex switch
-                    {
-                        1 => RegistryGrantView.Registry32,
-                        2 => RegistryGrantView.Registry64,
-                        _ => RegistryGrantView.Automatic
-                    }))
+                .Select(grant => BuildRegistryGrant(grant.Path, grant.AccessIndex, grant.ViewIndex))
                 .ToArray()
         };
     }
 
+    private static RegistryGrant BuildRegistryGrant(string path, int accessIndex, int viewIndex) =>
+        new(
+            path,
+            accessIndex == 0
+                ? RegistryGrantAccess.Read
+                : RegistryGrantAccess.ReadWrite,
+            viewIndex switch
+            {
+                1 => RegistryGrantView.Registry32,
+                2 => RegistryGrantView.Registry64,
+                _ => RegistryGrantView.Automatic
+            });
+
     internal static AppContainerLaunchOptions BuildLaunchOptions(
-        AppContainerSandboxDraft draft) =>
-        new(draft.ExecutablePath)
+        AppContainerSandboxDraft draft)
+    {
+        var workingDirectory = PathInput.Clean(draft.WorkingDirectory);
+        return new AppContainerLaunchOptions(PathInput.Clean(draft.ExecutablePath))
         {
             Arguments = draft.Arguments,
-            WorkingDirectory = string.IsNullOrWhiteSpace(draft.WorkingDirectory)
-                ? null
-                : draft.WorkingDirectory,
+            WorkingDirectory = workingDirectory.Length == 0 ? null : workingDirectory,
             IncludeTargetDirectoryGrant = draft.IncludeTargetAccess
         };
+    }
+
+    internal static string? FindInvalidCapabilityName(IEnumerable<string> capabilityNames) =>
+        capabilityNames.FirstOrDefault(name =>
+            name.Length > MaximumCapabilityNameLength ||
+            !name.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-'));
 
     private bool ValidateLaunchDraft(AppContainerSandboxDraft draft)
     {
@@ -955,6 +1013,17 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
         {
             ShowNotice(_manager?.BrokeredFileSystemSupport.Summary ?? "AppContainer support is still loading.");
             BrokeredFileSystemRadio.Focus();
+            return false;
+        }
+
+        if (_loadedCard?.IsActive != true &&
+            FindInvalidCapabilityName(draft.CustomCapabilityNames) is { } invalidCapability)
+        {
+            ShowNotice(
+                $"'{invalidCapability}' is not a valid capability name. Use one name per line " +
+                $"with only letters, digits, '.', '_' or '-' (up to {MaximumCapabilityNameLength} characters).");
+            SharedAccessTabs.SelectedItem = CapabilitiesTab;
+            CustomCapabilitiesTextBox.Focus();
             return false;
         }
 
@@ -1003,26 +1072,48 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
 
             if (eventArgs.ResourcePolicyCleanupAttempted)
             {
-                if (eventArgs.CleanupWarnings.Count == 0)
-                {
-                    ShowNotice(
-                        "The sandbox is idle. Its temporary ACL and BFS policy " +
-                        "changes were removed; the profile remains available " +
-                        "for another launch.");
-                }
-                else
-                {
-                    MessageBox.Show(
-                        Window.GetWindow(this),
-                        string.Join(
-                            Environment.NewLine + Environment.NewLine,
-                            eventArgs.CleanupWarnings),
-                        "Automatic sandbox cleanup was incomplete",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Warning);
-                }
+                ReportResourcePolicyCleanup(card, eventArgs);
             }
         });
+    }
+
+    internal void AttachCreatedSandbox(AppContainerSandboxCard card, AppContainerSandbox sandbox)
+    {
+        card.Attach(sandbox);
+        sandbox.Changed += SandboxChanged;
+    }
+
+    // The first process can exit, and release its policy, before the view
+    // subscribes to the new sandbox.
+    internal void ReportMissedResourcePolicyCleanup(AppContainerSandboxCard card)
+    {
+        if (card.Sandbox?.LastResourcePolicyCleanup is { } cleanup)
+        {
+            ReportResourcePolicyCleanup(card, cleanup);
+        }
+    }
+
+    private void ReportResourcePolicyCleanup(
+        AppContainerSandboxCard card,
+        AppContainerSandboxChangedEventArgs cleanup)
+    {
+        if (ReferenceEquals(card.ReportedResourcePolicyCleanup, cleanup))
+        {
+            return;
+        }
+
+        card.ReportedResourcePolicyCleanup = cleanup;
+        if (cleanup.CleanupWarnings.Count == 0)
+        {
+            ShowNotice(
+                "The sandbox is idle. Its temporary ACL and BFS policy " +
+                "changes were removed; the profile remains available " +
+                "for another launch.");
+        }
+        else
+        {
+            _reportIdleCleanupWarnings(cleanup.CleanupWarnings);
+        }
     }
 
     private void RemoveCard(AppContainerSandboxCard card)
@@ -1137,7 +1228,7 @@ public sealed partial class AppContainerWorkspaceView : UserControl, IDisposable
             }
             if (_loadedCard is not null) { LoadSelectedCard(); }
             return results.Where(result => !result.Completed)
-                .SelectMany(result => result.Warnings.Select(warning => $"AppContainer '{result.DisplayName}': {warning}"))
+                .SelectMany(result => result.Warnings.Select(warning => $"Sandbox '{result.DisplayName}': {warning}"))
                 .ToArray();
         }
         finally { if (!_disposed) { SetBusy(false); } }
