@@ -5,9 +5,15 @@
     <UseWPF>true</UseWPF>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\Shackles.ico</ApplicationIcon>
     <AssemblyName>Shackles</AssemblyName>
     <RootNamespace>Shackles.App</RootNamespace>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Simplified small-size artwork, used only by tools/render-icon.cs to build Shackles.ico. -->
+    <Page Remove="Assets\Icon\16.xaml;Assets\Icon\24.xaml" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Shackles.AppContainers\Shackles.AppContainers.csproj" />
