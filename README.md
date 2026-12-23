@@ -1,6 +1,6 @@
 # Shackles
 
-<img width="2465" height="1565" alt="image" src="https://github.com/user-attachments/assets/51912f2e-0ec1-4e0a-85f2-c745adbb55d1" />
+<img width="2465" height="1565" alt="image" src="https://github.com/user-attachments/assets/be441753-50a1-4893-b528-ab2a10f4144a" />
 
 Shackles is a Windows desktop app for applying and inspecting Windows process restrictions.
 
