@@ -26,7 +26,8 @@ internal sealed record JobCapabilitySet(
     CapabilityInfo UiRestrictions,
     CapabilityInfo NotificationLimits,
     CapabilityInfo ProcessorGroups,
-    CapabilityInfo EndOfJobAction)
+    CapabilityInfo EndOfJobAction,
+    int ActiveProcessorGroupCount = 0)
 {
     public static JobCapabilitySet Unavailable(string reason)
     {
@@ -52,7 +53,11 @@ internal sealed record JobAccountingDisplay(
     private static long ClampToLong(ulong value) => value > long.MaxValue ? long.MaxValue : (long)value;
 }
 
-internal sealed record LimitViolationDisplay(string Kind, string Detail, DateTimeOffset ObservedAt);
+/// <summary>ObservedAt is when Shackles sampled the violation state, not when the threshold was crossed.</summary>
+internal sealed record LimitViolationDisplay(string Kind, string Detail, DateTimeOffset ObservedAt)
+{
+    public string SampledAtDisplay => ObservedAt.ToLocalTime().ToString("G", System.Globalization.CultureInfo.CurrentCulture);
+}
 
 internal sealed class LiveJobNotificationDisplay(
     uint rawMessageCode,

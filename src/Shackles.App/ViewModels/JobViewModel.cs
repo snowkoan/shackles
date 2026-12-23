@@ -4,6 +4,7 @@ using System.Windows.Threading;
 using Shackles.App.Infrastructure;
 using Shackles.App.Models;
 using Shackles.App.Services;
+using JobObjectException = Shackles.JobObjects.JobObjectException;
 
 namespace Shackles.App.ViewModels;
 
@@ -29,18 +30,17 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
     private long _editorRevision;
     private bool _isSnapshotStale = true;
     private bool _hasSnapshot;
+    private bool _canPostEndOfJobNotification;
+    private RestrictionProfile? _draftBase;
+    private bool _hasOutsideRestrictionChanges;
 
     public JobViewModel(IJobSession session, JobCapabilitySet capabilities, int privateJobNumber)
     {
         _session = session;
         Capabilities = capabilities;
         _privateDisplayName = $"Private job {privateJobNumber}";
-        CanPostEndOfJobNotification = session.HasOwnedNotificationDelivery;
-        NotificationDeliveryBadge = CanPostEndOfJobNotification ? "OWNED LIVE PORT" : "SAMPLED ONLY";
-        NotificationDeliveryDescription = CanPostEndOfJobNotification
-            ? "Shackles owns and consumes this job's completion port; PostNotification is safe to select."
-            : "This opened handle does not own a completion port. An existing notification action can be preserved, but a new one requires an owned live port. Windows terminates members if the time limit expires without a port.";
-        Editor = new RestrictionEditorViewModel(CanPostEndOfJobNotification);
+        _canPostEndOfJobNotification = session.HasOwnedNotificationDelivery;
+        Editor = new RestrictionEditorViewModel(CanPostEndOfJobNotification, capabilities.ActiveProcessorGroupCount);
         RefreshCommand = new AsyncRelayCommand(RefreshFromCommandAsync, () => !IsBusy);
         ApplyCommand = new AsyncRelayCommand(ApplyFromCommandAsync, () => CanEditDraft && Editor.IsDirty);
         RevertCommand = new AsyncRelayCommand(RevertFromCommandAsync, () => !IsBusy && Editor.IsDirty);
@@ -55,9 +55,11 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
 
     public JobCapabilitySet Capabilities { get; }
     public RestrictionEditorViewModel Editor { get; }
-    public bool CanPostEndOfJobNotification { get; }
-    public string NotificationDeliveryBadge { get; }
-    public string NotificationDeliveryDescription { get; }
+    public bool CanPostEndOfJobNotification => _canPostEndOfJobNotification;
+    public string NotificationDeliveryBadge => CanPostEndOfJobNotification ? "OWNED LIVE PORT" : "SAMPLED ONLY";
+    public string NotificationDeliveryDescription => CanPostEndOfJobNotification
+        ? "Shackles owns and consumes this job's completion port; PostNotification is safe to select."
+        : "This handle does not own a live completion port. An existing notification action can be preserved, but a new one requires an owned live port. Windows terminates members if the time limit expires without a port.";
     public string LiveNotificationDescription => CanPostEndOfJobNotification
         ? "Live Windows job messages received by this handle appear here. This in-memory history is cleared when the job tab closes."
         : "No live completion-port stream is attached to this opened job. Use the sampled violation state below.";
@@ -68,7 +70,8 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand ApplyCommand { get; }
     public AsyncRelayCommand RevertCommand { get; }
 
-    public string DisplayName => string.IsNullOrWhiteSpace(_session.Name) ? _privateDisplayName : _session.Name;
+    public string? Name => _session.Name;
+    public string DisplayName => string.IsNullOrEmpty(_session.Name) ? _privateDisplayName : _session.Name;
     public string OriginBadge => _session.CreatedNew ? "CREATED" : "OPENED";
     public string OriginDescription => _session.CreatedNew
         ? "This handle created the job object."
@@ -118,6 +121,13 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
     {
         get => _isSnapshotStale;
         private set => SetProperty(ref _isSnapshotStale, value);
+    }
+
+    /// <summary>Windows reports restrictions that differ from the state the unsaved draft was loaded from.</summary>
+    public bool HasOutsideRestrictionChanges
+    {
+        get => _hasOutsideRestrictionChanges;
+        private set => SetProperty(ref _hasOutsideRestrictionChanges, value);
     }
 
     public string LastOperationMessage
@@ -185,15 +195,19 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         }).ConfigureAwait(true);
     }
 
-    public async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshStateAsync(acceptAsDraftBase: false);
+
+    private async Task RefreshStateAsync(bool acceptAsDraftBase)
     {
         await RunExclusiveAsync(async () =>
         {
-            await RefreshCoreAsync(reloadEditor: !Editor.IsDirty).ConfigureAwait(true);
+            await RefreshCoreAsync(reloadEditor: !Editor.IsDirty, acceptAsDraftBase: acceptAsDraftBase).ConfigureAwait(true);
             LastOperationFailed = false;
-            LastOperationMessage = Editor.IsDirty
-                ? "Membership refreshed. Unsaved restriction edits were preserved."
-                : "Job state refreshed.";
+            LastOperationMessage = !Editor.IsDirty
+                ? "Job state refreshed."
+                : HasOutsideRestrictionChanges
+                    ? "Membership refreshed. Windows reports restriction changes made outside your unsaved draft, which was preserved. Select Revert to load the current settings, or Apply to replace them with your draft."
+                    : "Membership refreshed. Unsaved restriction edits were preserved.";
         }).ConfigureAwait(true);
     }
 
@@ -216,21 +230,37 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
             }
 
             var editorRevision = Volatile.Read(ref _editorRevision);
+            var previousKillOnClose = KillOnCloseConfigured;
+            var previousLiveNotificationOwnerRequired = LiveNotificationOwnerRequiredOnClose;
             // A failure can leave earlier native information classes applied. Keep close
             // warnings conservative until a successful read-back confirms the settings.
             KillOnCloseConfigured |= profile.HardLimits.KillOnJobClose;
             LiveNotificationOwnerRequiredOnClose |= RequiresLiveNotificationOwner(profile);
-            await Task.Run(() => _session.ApplyRestrictions(profile)).ConfigureAwait(true);
+            try
+            {
+                await Task.Run(() => _session.ApplyRestrictions(profile)).ConfigureAwait(true);
+            }
+            catch (Exception ex) when (!MayHavePartiallyApplied(ex))
+            {
+                KillOnCloseConfigured = previousKillOnClose;
+                LiveNotificationOwnerRequiredOnClose = previousLiveNotificationOwnerRequired;
+                throw;
+            }
+
             LastOperationFailed = false;
             LastOperationMessage = "Restrictions accepted by Windows.";
-            if (await RefreshAfterMutationAsync(reloadEditor: true, editorRevision).ConfigureAwait(true))
+            if (await RefreshAfterMutationAsync(reloadEditor: true, editorRevision, acceptAsDraftBase: true).ConfigureAwait(true))
             {
                 LastOperationMessage = Editor.IsDirty
                     ? "Restrictions applied and read back from Windows. Newer unsaved edits were preserved."
                     : "Restrictions applied and read back from Windows.";
             }
-        }).ConfigureAwait(true);
+        }, MayHavePartiallyApplied).ConfigureAwait(true);
     }
+
+    // Only a native write failure can leave earlier information classes applied. Validation,
+    // overflow, and unsupported-feature rejections happen before the first write.
+    private static bool MayHavePartiallyApplied(Exception exception) => exception is JobObjectException;
 
     private async Task RefreshFromCommandAsync()
     {
@@ -244,20 +274,25 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task ApplyFromCommandAsync()
+    internal async Task ApplyFromCommandAsync()
     {
         try
         {
             await ApplyAsync().ConfigureAwait(true);
         }
+        catch (Exception ex) when (!MayHavePartiallyApplied(ex))
+        {
+            // RunExclusiveAsync has already reported the rejection; Windows state is unchanged.
+        }
         catch
         {
             // SetInformationJobObject is not transactional across information classes.
             // Refresh membership and safety-sensitive read-back while preserving the draft.
+            // Any difference now came from this draft, so it is not reported as an outside change.
             var applyError = LastOperationMessage;
             try
             {
-                await RefreshAsync().ConfigureAwait(true);
+                await RefreshStateAsync(acceptAsDraftBase: true).ConfigureAwait(true);
             }
             catch
             {
@@ -293,11 +328,11 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         }).ConfigureAwait(true);
     }
 
-    private async Task<bool> RefreshAfterMutationAsync(bool reloadEditor, long? editorRevision = null)
+    private async Task<bool> RefreshAfterMutationAsync(bool reloadEditor, long? editorRevision = null, bool acceptAsDraftBase = false)
     {
         try
         {
-            await RefreshCoreAsync(reloadEditor, editorRevision).ConfigureAwait(true);
+            await RefreshCoreAsync(reloadEditor, editorRevision, acceptAsDraftBase).ConfigureAwait(true);
             return true;
         }
         catch (Exception ex)
@@ -308,12 +343,13 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task RefreshCoreAsync(bool reloadEditor, long? editorRevision = null)
+    private async Task RefreshCoreAsync(bool reloadEditor, long? editorRevision = null, bool acceptAsDraftBase = false)
     {
         var expectedRevision = editorRevision ?? Volatile.Read(ref _editorRevision);
         var snapshot = await Task.Run(_session.GetSnapshot).ConfigureAwait(true);
         HasSnapshot = true;
         Accounting = snapshot.Accounting;
+        UpdateNotificationDelivery();
 
         Members.Clear();
         foreach (var processId in snapshot.ProcessIds.Order())
@@ -330,6 +366,17 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         if (reloadEditor && expectedRevision == Volatile.Read(ref _editorRevision))
         {
             Editor.Load(snapshot.Restrictions);
+            acceptAsDraftBase = true;
+        }
+
+        if (acceptAsDraftBase || _draftBase is null)
+        {
+            _draftBase = snapshot.Restrictions;
+            HasOutsideRestrictionChanges = false;
+        }
+        else if (Editor.IsDirty && !HaveSameRestrictions(_draftBase, snapshot.Restrictions))
+        {
+            HasOutsideRestrictionChanges = true;
         }
 
         RestrictionSummary = BuildRestrictionSummary(snapshot.Restrictions);
@@ -344,13 +391,38 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         CanPostEndOfJobNotification && profile.EndAction == JobEndAction.PostNotification &&
         profile.HardLimits.PerJobUserTimeLimit.HasValue;
 
-    private Task<bool> RunExclusiveAsync(Func<Task> action) => RunExclusiveAsync(async () =>
+    // The owned port's loop can stop after a delivery error, so ownership is re-read on every refresh.
+    private void UpdateNotificationDelivery()
     {
-        await action().ConfigureAwait(true);
-        return true;
-    });
+        var canPost = _session.HasOwnedNotificationDelivery;
+        if (canPost == _canPostEndOfJobNotification)
+        {
+            return;
+        }
 
-    private async Task<T> RunExclusiveAsync<T>(Func<Task<T>> action)
+        _canPostEndOfJobNotification = canPost;
+        Editor.SetCanPostEndOfJobNotification(canPost);
+        OnPropertyChanged(nameof(CanPostEndOfJobNotification));
+        OnPropertyChanged(nameof(NotificationDeliveryBadge));
+        OnPropertyChanged(nameof(NotificationDeliveryDescription));
+        OnPropertyChanged(nameof(LiveNotificationDescription));
+    }
+
+    private static bool HaveSameRestrictions(RestrictionProfile first, RestrictionProfile second) =>
+        first with { ProcessorGroups = Array.Empty<ProcessorGroupAffinity>() } ==
+            second with { ProcessorGroups = Array.Empty<ProcessorGroupAffinity>() } &&
+        first.ProcessorGroups.SequenceEqual(second.ProcessorGroups);
+
+    private Task<bool> RunExclusiveAsync(Func<Task> action, Func<Exception, bool>? marksSnapshotStale = null) =>
+        RunExclusiveAsync(
+            async () =>
+            {
+                await action().ConfigureAwait(true);
+                return true;
+            },
+            marksSnapshotStale);
+
+    private async Task<T> RunExclusiveAsync<T>(Func<Task<T>> action, Func<Exception, bool>? marksSnapshotStale = null)
     {
         ThrowIfDisposed();
         await _operationGate.WaitAsync().ConfigureAwait(true);
@@ -362,7 +434,7 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            IsSnapshotStale = true;
+            IsSnapshotStale |= marksSnapshotStale?.Invoke(ex) ?? true;
             LastOperationFailed = true;
             LastOperationMessage = ToUserMessage(ex);
             throw;

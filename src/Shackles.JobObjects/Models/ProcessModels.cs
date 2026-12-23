@@ -13,6 +13,12 @@ public sealed record ProcessIdentityCaptureResult(
     JobOperationError? Error)
 {
     public bool Succeeded => Identity.HasValue && Error is null;
+
+    /// <summary>
+    /// The Win32 image path read through the same process handle as the creation time, so it describes
+    /// the identified process rather than a later owner of the PID. Null when Windows did not return it.
+    /// </summary>
+    public string? ImagePath { get; init; }
 }
 
 public enum JobOperation

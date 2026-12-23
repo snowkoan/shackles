@@ -28,7 +28,8 @@ public partial class JobNameDialog : Window
 
     private void AcceptButton_Click(object sender, RoutedEventArgs e)
     {
-        var name = NameBox.Text.Trim();
+        // Spaces are significant in kernel object names, so the text is used exactly as typed.
+        var name = NameBox.Text;
         if (_openExisting && string.IsNullOrWhiteSpace(name))
         {
             ShowError("Enter the exact name of the job to open.");

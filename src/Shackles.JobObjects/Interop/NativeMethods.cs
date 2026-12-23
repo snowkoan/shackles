@@ -38,6 +38,13 @@ internal static partial class NativeMethods
         out NativeFileTime kernelTime,
         out NativeFileTime userTime);
 
+    [LibraryImport(Kernel32, EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    internal static unsafe partial int QueryFullProcessImageName(
+        SafeProcessHandle process,
+        uint flags,
+        char* exeName,
+        ref uint size);
+
     [LibraryImport(Kernel32, SetLastError = true)]
     internal static partial int AssignProcessToJobObject(SafeJobHandle job, SafeProcessHandle process);
 

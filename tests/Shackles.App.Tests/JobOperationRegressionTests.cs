@@ -1,6 +1,8 @@
 using Shackles.App.Models;
 using Shackles.App.Services;
 using Shackles.App.ViewModels;
+using JobObjectException = Shackles.JobObjects.JobObjectException;
+using JobOperation = Shackles.JobObjects.JobOperation;
 
 namespace Shackles.App.Tests;
 
@@ -306,6 +308,160 @@ public sealed class JobOperationRegressionTests
         Assert.AreEqual(0, main.Jobs.Count);
     }
 
+    [TestMethod]
+    public async Task CloseAllWarningsNameTheJobWithoutTheWorkspacePrefix()
+    {
+        var session = new FakeSession { Name = "build", DisposeAction = () => throw new InvalidOperationException("close unavailable") };
+        using var main = new MainViewModel(new FakeService(session), () => []);
+        var job = CreateJob(session);
+        main.Jobs.Add(job);
+
+        var warnings = await main.CloseAllAsync();
+
+        Assert.AreEqual("build: close unavailable", warnings.Single());
+        session.DisposeAction = null;
+    }
+
+    [TestMethod]
+    public async Task RejectedApplyKeepsStateFreshAndRestoresCloseWarnings()
+    {
+        var session = new FakeSession();
+        using var job = await CreateInitializedJobAsync(session);
+        var snapshotCalls = session.SnapshotCalls;
+        session.Apply = _ => throw new ArgumentException("conflicting affinity edits");
+        job.Editor.KillOnJobClose = true;
+
+        await job.ApplyFromCommandAsync();
+
+        Assert.IsTrue(job.LastOperationFailed);
+        StringAssert.Contains(job.LastOperationMessage, "conflicting affinity edits");
+        Assert.IsFalse(job.LastOperationMessage.Contains("Earlier information classes", StringComparison.Ordinal), job.LastOperationMessage);
+        Assert.IsFalse(job.IsSnapshotStale);
+        Assert.IsFalse(job.KillOnCloseConfigured);
+        Assert.IsTrue(job.Editor.IsDirty);
+        Assert.AreEqual(snapshotCalls, session.SnapshotCalls);
+    }
+
+    [TestMethod]
+    public async Task NativeApplyFailureRefreshesAndWarnsAboutPartialApplication()
+    {
+        var session = new FakeSession();
+        using var job = await CreateInitializedJobAsync(session);
+        var snapshotCalls = session.SnapshotCalls;
+        session.Apply = _ => throw new JobObjectException(JobOperation.SetInformation, 5, "Access is denied.");
+        job.Editor.KillOnJobClose = true;
+
+        await job.ApplyFromCommandAsync();
+
+        Assert.IsTrue(job.LastOperationFailed);
+        StringAssert.Contains(job.LastOperationMessage, "Access is denied.");
+        StringAssert.Contains(job.LastOperationMessage, "Earlier information classes may already have been applied");
+        Assert.IsTrue(session.SnapshotCalls > snapshotCalls);
+        Assert.IsTrue(job.KillOnCloseConfigured);
+        Assert.IsTrue(job.Editor.IsDirty);
+        Assert.IsFalse(job.HasOutsideRestrictionChanges);
+    }
+
+    [TestMethod]
+    public async Task RefreshWithUnsavedDraftReportsRestrictionChangesMadeElsewhere()
+    {
+        var session = new FakeSession();
+        using var job = await CreateInitializedJobAsync(session);
+        job.Editor.BreakawayAllowed = true;
+
+        await job.RefreshAsync();
+        Assert.IsFalse(job.HasOutsideRestrictionChanges);
+        StringAssert.Contains(job.LastOperationMessage, "Unsaved restriction edits were preserved");
+
+        var outside = RestrictionProfile.Empty with { HardLimits = new HardLimitSettings(KillOnJobClose: true) };
+        session.ReadSnapshot = () => Snapshot(outside);
+        await job.RefreshAsync();
+
+        Assert.IsTrue(job.HasOutsideRestrictionChanges);
+        Assert.IsTrue(job.Editor.BreakawayAllowed);
+        Assert.IsFalse(job.Editor.KillOnJobClose);
+        StringAssert.Contains(job.LastOperationMessage, "restriction changes made outside your unsaved draft");
+
+        await job.RevertAsync();
+        Assert.IsFalse(job.HasOutsideRestrictionChanges);
+        Assert.IsTrue(job.Editor.KillOnJobClose);
+        Assert.IsFalse(job.Editor.BreakawayAllowed);
+        Assert.IsFalse(job.Editor.IsDirty);
+    }
+
+    [TestMethod]
+    public async Task RefreshRereadsNotificationOwnership()
+    {
+        var session = new FakeSession();
+        using var job = await CreateInitializedJobAsync(session);
+        Assert.IsTrue(job.CanPostEndOfJobNotification);
+        Assert.AreEqual("OWNED LIVE PORT", job.NotificationDeliveryBadge);
+        var changed = new List<string?>();
+        job.PropertyChanged += (_, args) => changed.Add(args.PropertyName);
+
+        session.HasOwnedNotificationDelivery = false;
+        await job.RefreshAsync();
+
+        Assert.IsFalse(job.CanPostEndOfJobNotification);
+        Assert.AreEqual("SAMPLED ONLY", job.NotificationDeliveryBadge);
+        CollectionAssert.Contains(changed, nameof(JobViewModel.NotificationDeliveryBadge));
+        Assert.IsFalse(job.Editor.EndActionChoices.Any(choice => choice.Value == JobEndAction.PostNotification));
+    }
+
+    [TestMethod]
+    public async Task OpeningAnOpenJobByEquivalentNameSelectsTheExistingTab()
+    {
+        var service = new FakeService(new FakeSession()) { SessionsUseRequestedNames = true };
+        using var main = new MainViewModel(service, () => []);
+        var first = await main.OpenJobAsync("Build");
+        Assert.IsNotNull(first);
+
+        Assert.AreSame(first, await main.OpenJobAsync(@"Local\Build"));
+        Assert.AreSame(first, await main.CreateJobAsync("Build"));
+        Assert.AreSame(first, main.SelectedJob);
+        StringAssert.Contains(main.StatusMessage, "already open");
+        Assert.AreEqual("Build", service.OpenedNames.Single());
+        Assert.AreEqual(0, service.CreatedNames.Count);
+
+        var differentCase = await main.OpenJobAsync("build");
+        Assert.AreNotSame(first, differentCase);
+        Assert.AreEqual(2, main.Jobs.Count);
+    }
+
+    [TestMethod]
+    public async Task NamedJobMatchingAPrivateJobLabelIsStillOpened()
+    {
+        var service = new FakeService(new FakeSession()) { SessionsUseRequestedNames = true };
+        using var main = new MainViewModel(service, () => []);
+        var privateJob = await main.CreateJobAsync(null);
+        Assert.IsNotNull(privateJob);
+
+        var named = await main.OpenJobAsync(privateJob.DisplayName);
+
+        Assert.IsNotNull(named);
+        Assert.AreNotSame(privateJob, named);
+        Assert.AreEqual(privateJob.DisplayName, service.OpenedNames.Single());
+    }
+
+    [TestMethod]
+    public async Task JobNamesKeepSurroundingSpaces()
+    {
+        var service = new FakeService(new FakeSession()) { SessionsUseRequestedNames = true };
+        using var main = new MainViewModel(service, () => []);
+
+        var spaced = await main.OpenJobAsync(" Build ");
+        var plain = await main.OpenJobAsync("Build");
+        await main.CreateJobAsync(" Spaced ");
+        await main.CreateJobAsync("   ");
+
+        Assert.AreNotSame(spaced, plain);
+        Assert.AreEqual(" Build ", spaced!.DisplayName);
+        Assert.AreEqual("[ Build ][Build]", string.Concat(service.OpenedNames.Select(name => $"[{name}]")));
+        Assert.HasCount(2, service.CreatedNames);
+        Assert.AreEqual(" Spaced ", service.CreatedNames[0]);
+        Assert.IsNull(service.CreatedNames[1]);
+    }
+
     private static JobViewModel CreateJob(FakeSession session) => new(session, JobCapabilitySet.Unavailable("test"), 1);
     private static async Task<JobViewModel> CreateInitializedJobAsync(FakeSession session)
     {
@@ -331,12 +487,12 @@ public sealed class JobOperationRegressionTests
 
     private sealed class FakeSession : IJobSession
     {
-        public string? Name => null;
+        public string? Name { get; init; }
         public bool CreatedNew => true;
-        public bool HasOwnedNotificationDelivery => true;
+        public bool HasOwnedNotificationDelivery { get; set; } = true;
         public event EventHandler<LiveJobNotificationDisplay>? NotificationReceived { add { } remove { } }
         public Func<JobSessionSnapshot>? ReadSnapshot { get; set; }
-        public Action<RestrictionProfile>? Apply { get; init; }
+        public Action<RestrictionProfile>? Apply { get; set; }
         public RestrictionProfile? AppliedProfile { get; private set; }
         public IReadOnlyList<AssignmentOutcome>? AssignmentResults { get; init; }
         public Exception? LaunchError { get; init; }
@@ -344,7 +500,7 @@ public sealed class JobOperationRegressionTests
         public int AssignmentCalls { get; private set; }
         public int SnapshotCalls { get; private set; }
         public int DisposeCalls { get; private set; }
-        public Action? DisposeAction { get; init; }
+        public Action? DisposeAction { get; set; }
         public JobSessionSnapshot GetSnapshot() { SnapshotCalls++; return ReadSnapshot?.Invoke() ?? Snapshot(AppliedProfile); }
         public void ApplyRestrictions(RestrictionProfile restrictions) { AppliedProfile = restrictions; Apply?.Invoke(restrictions); }
         public IReadOnlyList<AssignmentOutcome> AssignProcesses(IReadOnlyCollection<ProcessIdentity> processes)
@@ -358,10 +514,23 @@ public sealed class JobOperationRegressionTests
 
     private sealed class FakeService(FakeSession session) : IJobControlService
     {
+        public bool SessionsUseRequestedNames { get; init; }
+        public List<string?> CreatedNames { get; } = [];
+        public List<string> OpenedNames { get; } = [];
         public JobCapabilitySet Capabilities => JobCapabilitySet.Unavailable("test");
         public ProcessIdentityCaptureResult CaptureProcessIdentity(int processId) => new(100, null);
-        public IJobSession CreateJob(string? name) => session;
-        public IJobSession OpenJob(string name) => session;
+        public IJobSession CreateJob(string? name)
+        {
+            CreatedNames.Add(name);
+            return SessionsUseRequestedNames ? new FakeSession { Name = name } : session;
+        }
+
+        public IJobSession OpenJob(string name)
+        {
+            OpenedNames.Add(name);
+            return SessionsUseRequestedNames ? new FakeSession { Name = name } : session;
+        }
+
         public void Dispose() { }
     }
 }

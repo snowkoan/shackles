@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -30,7 +31,8 @@ public sealed partial class JobObject
         EnsureWindows();
         try
         {
-            return new ProcessIdentityCaptureResult(processId, CaptureProcessIdentityCore(processId), null);
+            var (identity, imagePath) = CaptureProcessIdentityCore(processId, readImagePath: true);
+            return new ProcessIdentityCaptureResult(processId, identity, null) { ImagePath = imagePath };
         }
         catch (JobObjectException exception)
         {
@@ -42,10 +44,12 @@ public sealed partial class JobObject
     {
         ValidateProcessId(processId);
         ThrowIfDisposed();
-        return CaptureProcessIdentityCore(processId);
+        return CaptureProcessIdentityCore(processId, readImagePath: false).Identity;
     }
 
-    private static ProcessIdentity CaptureProcessIdentityCore(int processId)
+    private static (ProcessIdentity Identity, string? ImagePath) CaptureProcessIdentityCore(
+        int processId,
+        bool readImagePath)
     {
         var rawProcess = NativeMethods.OpenProcess(
             ProcessIdentityQueryAccess,
@@ -58,9 +62,41 @@ public sealed partial class JobObject
             throw CreateOpenProcessException(processId, ProcessIdentityQueryAccess, error);
         }
 
-        return new ProcessIdentity(
+        var identity = new ProcessIdentity(
             processId,
             GetCreationTime(process, processId, DescribeProcessAccess(ProcessIdentityQueryAccess)));
+        return (identity, readImagePath ? TryGetImagePath(process) : null);
+    }
+
+    private static unsafe string? TryGetImagePath(SafeProcessHandle process)
+    {
+        // Win32 paths can exceed MAX_PATH, up to the 32,767-character UNICODE_STRING limit.
+        foreach (var capacity in (ReadOnlySpan<int>)[1_024, 32_768])
+        {
+            var buffer = ArrayPool<char>.Shared.Rent(capacity);
+            try
+            {
+                var size = checked((uint)buffer.Length);
+                fixed (char* pointer = buffer)
+                {
+                    if (NativeMethods.QueryFullProcessImageName(process, flags: 0, pointer, ref size) != 0)
+                    {
+                        return new string(buffer, 0, checked((int)size));
+                    }
+                }
+
+                if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer)
+                {
+                    return null;
+                }
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
