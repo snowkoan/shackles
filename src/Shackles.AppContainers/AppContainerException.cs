@@ -28,11 +28,14 @@ public sealed class AppContainerException : Exception
     {
         Operation = operation;
         NativeErrorCode = nativeErrorCode;
+        Detail = message;
     }
 
     public AppContainerOperation Operation { get; }
 
     public int? NativeErrorCode { get; }
+
+    internal string Detail { get; }
 
     internal static AppContainerException FromWin32(
         AppContainerOperation operation,

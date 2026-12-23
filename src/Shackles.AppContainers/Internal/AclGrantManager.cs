@@ -26,7 +26,7 @@ internal sealed record TrackedAclGrant
     internal static TrackedAclGrant From(FileSystemGrant grant) => new()
     {
         Kind = TrackedGrantKind.FileSystem,
-        Target = Path.GetFullPath(grant.Path),
+        Target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(grant.Path)),
         IsDirectory = grant.IsDirectory,
         FileSystemAccess = grant.Access
     };
@@ -47,6 +47,8 @@ internal sealed record TrackedAclGrant
 internal static class AclGrantManager
 {
     private const uint ErrorSuccess = 0;
+    private const uint ErrorFileNotFound = 2;
+    private const uint ErrorPathNotFound = 3;
     private const uint ErrorAccessDenied = 5;
     private const byte AccessAllowedAceType = 0;
     private const byte AccessDeniedAceType = 1;
@@ -92,6 +94,15 @@ internal static class AclGrantManager
         }
 
         var normalized = TrackedAclGrant.From(grant);
+        if (!normalized.Target.Contains('\\', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Choose a key below '{normalized.Target}'. A registry grant " +
+                "covers the key and all of its subkeys, so Shackles does not " +
+                "grant a whole registry root.",
+                nameof(grant));
+        }
+
         using var key = RegistryPath.Open(normalized.Target, normalized.RegistryView);
         return normalized;
     }
@@ -102,7 +113,7 @@ internal static class AclGrantManager
         ArgumentNullException.ThrowIfNull(sidBytes);
         try
         {
-            Update(grant, sidBytes, AccessMode.GrantAccess);
+            Grant(grant, sidBytes);
             if (!HasExpectedAce(grant, sidBytes, GetAccessMask(grant)))
             {
                 throw new AppContainerException(
@@ -131,36 +142,32 @@ internal static class AclGrantManager
     {
         try
         {
-            Update(grant, sidBytes, AccessMode.RevokeAccess);
+            ArgumentNullException.ThrowIfNull(grant);
+            ArgumentNullException.ThrowIfNull(sidBytes);
+            if (!RevokeExplicitAces(grant, sidBytes))
+            {
+                return null;
+            }
+
             return HasExplicitAce(grant, sidBytes)
                 ? $"The sandbox ACE remains on '{grant.Target}' after Windows reported successful revocation."
                 : null;
         }
         catch (Exception exception)
         {
-            return $"Could not revoke the sandbox grant from '{grant.Target}': {exception.Message}";
+            return $"Could not revoke the sandbox grant from '{grant?.Target}': {exception.Message}";
         }
     }
 
-    private static unsafe void Update(TrackedAclGrant grant, byte[] sidBytes, AccessMode mode)
+    private static unsafe void Grant(TrackedAclGrant grant, byte[] sidBytes)
     {
-        if (mode == AccessMode.RevokeAccess)
-        {
-            RevokeExplicitAces(grant, sidBytes);
-            return;
-        }
-
         fixed (byte* sid = sidBytes)
         {
             var entry = new NativeExplicitAccess
             {
-                AccessPermissions = mode == AccessMode.GrantAccess ? GetAccessMask(grant) : 0,
-                AccessMode = mode,
-                Inheritance = mode == AccessMode.GrantAccess &&
-                              grant.Kind == TrackedGrantKind.FileSystem &&
-                              grant.IsDirectory
-                    ? ContainerInheritAce | ObjectInheritAce
-                    : 0,
+                AccessPermissions = GetAccessMask(grant),
+                AccessMode = AccessMode.GrantAccess,
+                Inheritance = GetInheritance(grant),
                 Trustee = new NativeTrustee
                 {
                     MultipleTrusteeOperation = MultipleTrusteeOperation.NoMultipleTrustee,
@@ -177,12 +184,23 @@ internal static class AclGrantManager
             else
             {
                 using var key = RegistryPath.Open(grant.Target, grant.RegistryView);
-                UpdateRegistryAcl(key, &entry);
+                UpdateRegistryAcl(key, grant.Target, &entry);
             }
         }
     }
 
-    private static unsafe void RevokeExplicitAces(
+    // Both directions use SetNamedSecurityInfo/SetSecurityInfo, which propagate
+    // inheritable entries to existing children, so revocation also removes the
+    // inherited copies that the grant placed on subfolders and subkeys.
+    private static uint GetInheritance(TrackedAclGrant grant) => grant.Kind switch
+    {
+        TrackedGrantKind.Registry => ContainerInheritAce,
+        _ when grant.IsDirectory => ContainerInheritAce | ObjectInheritAce,
+        _ => 0
+    };
+
+    // Returns false when the target no longer exists, so no sandbox entry can remain on it.
+    private static unsafe bool RevokeExplicitAces(
         TrackedAclGrant grant,
         byte[] sidBytes)
     {
@@ -190,19 +208,56 @@ internal static class AclGrantManager
         {
             if (grant.Kind == TrackedGrantKind.FileSystem)
             {
-                RebuildFileSystemAclWithoutSid(grant.Target, (nint)sid);
+                return RebuildFileSystemAclWithoutSid(grant.Target, (nint)sid);
             }
-            else
+
+            var openResult = RegistryPath.TryOpen(
+                grant.Target,
+                grant.RegistryView,
+                out var key);
+            if (openResult == (int)ErrorFileNotFound &&
+                RegistryPath.HiveExists(grant.Target, grant.RegistryView))
             {
-                using var key = RegistryPath.Open(
-                    grant.Target,
-                    grant.RegistryView);
+                return false;
+            }
+
+            using (key)
+            {
+                if (key is null)
+                {
+                    throw RegistryPath.OpenFailure(grant.Target, openResult);
+                }
+
                 RebuildRegistryAclWithoutSid(key, grant.Target, (nint)sid);
             }
+
+            return true;
         }
     }
 
-    private static void RebuildFileSystemAclWithoutSid(
+    // A missing target is treated as deleted only while the volume that held it
+    // is still reachable; an offline volume or share must keep the grant for retry.
+    private static bool WasDeleted(string path, uint error)
+    {
+        if (error is not (ErrorFileNotFound or ErrorPathNotFound))
+        {
+            return false;
+        }
+
+        for (var ancestor = Path.GetDirectoryName(path);
+             !string.IsNullOrEmpty(ancestor);
+             ancestor = Path.GetDirectoryName(ancestor))
+        {
+            if (Directory.Exists(ancestor))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool RebuildFileSystemAclWithoutSid(
         string path,
         nint sid)
     {
@@ -215,6 +270,11 @@ internal static class AclGrantManager
             out var oldAcl,
             out _,
             out var securityDescriptor);
+        if (result != ErrorSuccess && WasDeleted(path, result))
+        {
+            return false;
+        }
+
         if (result != ErrorSuccess)
         {
             throw AppContainerException.FromWin32(
@@ -229,7 +289,7 @@ internal static class AclGrantManager
             newAcl = BuildAclWithoutExplicitSid(oldAcl, sid);
             if (newAcl == 0)
             {
-                return;
+                return true;
             }
 
             result = NativeMethods.SetNamedSecurityInfo(
@@ -247,6 +307,8 @@ internal static class AclGrantManager
                     checked((int)result),
                     $"Could not write the cleaned ACL on '{path}'.");
             }
+
+            return true;
         }
         finally
         {
@@ -423,6 +485,7 @@ internal static class AclGrantManager
         nint newAcl = 0;
         try
         {
+            ThrowIfNullDacl(oldAcl, AppContainerOperation.ApplyFileGrant, path);
             result = NativeMethods.SetEntriesInAcl(1, entry, oldAcl, out newAcl);
             if (result != ErrorSuccess)
             {
@@ -465,7 +528,10 @@ internal static class AclGrantManager
         }
     }
 
-    private static unsafe void UpdateRegistryAcl(SafeRegistryKeyHandle key, NativeExplicitAccess* entry)
+    private static unsafe void UpdateRegistryAcl(
+        SafeRegistryKeyHandle key,
+        string path,
+        NativeExplicitAccess* entry)
     {
         var result = NativeMethods.GetSecurityInfo(
             key,
@@ -487,6 +553,7 @@ internal static class AclGrantManager
         nint newAcl = 0;
         try
         {
+            ThrowIfNullDacl(oldAcl, AppContainerOperation.ApplyRegistryGrant, path);
             result = NativeMethods.SetEntriesInAcl(1, entry, oldAcl, out newAcl);
             if (result != ErrorSuccess)
             {
@@ -529,10 +596,28 @@ internal static class AclGrantManager
         }
     }
 
+    // A NULL DACL already allows everyone full access. Merging one entry into it
+    // would create an ACL that allows only the sandbox, and removing that entry
+    // later would leave an empty ACL that denies everyone.
+    private static void ThrowIfNullDacl(
+        nint acl,
+        AppContainerOperation operation,
+        string path)
+    {
+        if (acl == 0)
+        {
+            throw new AppContainerException(
+                operation,
+                $"'{path}' has no access control list (a NULL DACL), so " +
+                "everyone already has full access. Shackles will not replace " +
+                "it with an ACL that grants access only to the sandbox.");
+        }
+    }
+
     private static bool HasExpectedAce(TrackedAclGrant grant, byte[] sidBytes, uint expectedMask) =>
         InspectAcl(grant, sidBytes, expectedMask, requireMask: true);
 
-    private static bool HasExplicitAce(TrackedAclGrant grant, byte[] sidBytes) =>
+    internal static bool HasExplicitAce(TrackedAclGrant grant, byte[] sidBytes) =>
         InspectAcl(grant, sidBytes, expectedMask: 0, requireMask: false);
 
     private static unsafe bool InspectAcl(
@@ -646,6 +731,8 @@ internal static class AclGrantManager
 
 internal static class RegistryPath
 {
+    private const int ErrorSuccess = 0;
+    private const int ErrorAccessDenied = 5;
     private const uint ReadControl = 0x00020000;
     private const uint WriteDac = 0x00040000;
     private const uint KeyWow6432 = 0x00000200;
@@ -657,11 +744,65 @@ internal static class RegistryPath
         var separator = trimmed.IndexOf('\\');
         var rootName = separator < 0 ? trimmed : trimmed[..separator];
         var subKey = separator < 0 ? string.Empty : trimmed[(separator + 1)..].TrimStart('\\');
+        if (TryParseRoot(rootName) is null && subKey.Length > 0)
+        {
+            // Regedit's address bar prefixes paths with its localized "Computer" node.
+            var nextSeparator = subKey.IndexOf('\\');
+            var nextRoot = nextSeparator < 0 ? subKey : subKey[..nextSeparator];
+            if (TryParseRoot(nextRoot) is not null)
+            {
+                rootName = nextRoot;
+                subKey = nextSeparator < 0 ? string.Empty : subKey[(nextSeparator + 1)..].TrimStart('\\');
+            }
+        }
+
         var canonicalRoot = ParseRoot(rootName).CanonicalName;
         return subKey.Length == 0 ? canonicalRoot : $"{canonicalRoot}\\{subKey}";
     }
 
     internal static SafeRegistryKeyHandle Open(string normalizedPath, RegistryGrantView view)
+    {
+        var result = TryOpen(normalizedPath, view, out var key);
+        return key ?? throw OpenFailure(normalizedPath, result);
+    }
+
+    internal static int TryOpen(
+        string normalizedPath,
+        RegistryGrantView view,
+        out SafeRegistryKeyHandle? key) =>
+        TryOpen(normalizedPath, view, ReadControl | WriteDac, out key);
+
+    // A root alone does not count: under HKEY_USERS or HKLM, the first key below
+    // the root can be a hive that is only unloaded, not deleted.
+    internal static bool HiveExists(string normalizedPath, RegistryGrantView view)
+    {
+        for (var separator = normalizedPath.LastIndexOf('\\');
+             separator > 0 && normalizedPath.IndexOf('\\') < separator;
+             separator = normalizedPath.LastIndexOf('\\', separator - 1))
+        {
+            var result = TryOpen(normalizedPath[..separator], view, ReadControl, out var ancestor);
+            ancestor?.Dispose();
+            // Windows reports access denied only for a key that exists.
+            if (result is ErrorSuccess or ErrorAccessDenied)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static AppContainerException OpenFailure(string normalizedPath, int result) =>
+        AppContainerException.FromWin32(
+            AppContainerOperation.ApplyRegistryGrant,
+            result,
+            $"Could not open registry key '{normalizedPath}' for ACL management.");
+
+    private static int TryOpen(
+        string normalizedPath,
+        RegistryGrantView view,
+        uint access,
+        out SafeRegistryKeyHandle? key)
     {
         var separator = normalizedPath.IndexOf('\\');
         var rootName = separator < 0 ? normalizedPath : normalizedPath[..separator];
@@ -678,22 +819,23 @@ internal static class RegistryPath
             root.Handle,
             subKey,
             0,
-            ReadControl | WriteDac | viewAccess,
+            access | viewAccess,
             out var rawKey);
-        var key = new SafeRegistryKeyHandle(rawKey);
-        if (result != 0)
+        key = new SafeRegistryKeyHandle(rawKey);
+        if (result != ErrorSuccess)
         {
             key.Dispose();
-            throw AppContainerException.FromWin32(
-                AppContainerOperation.ApplyRegistryGrant,
-                result,
-                $"Could not open registry key '{normalizedPath}' for ACL management.");
+            key = null;
         }
 
-        return key;
+        return result;
     }
 
     private static (nint Handle, string CanonicalName) ParseRoot(string rootName) =>
+        TryParseRoot(rootName) ??
+        throw new ArgumentException($"Unsupported registry root '{rootName}'. Use HKCU, HKLM, HKCR, HKU, or HKCC.");
+
+    private static (nint Handle, string CanonicalName)? TryParseRoot(string rootName) =>
         rootName.ToUpperInvariant() switch
         {
             "HKCR" or "HKEY_CLASSES_ROOT" => (unchecked((nint)0x80000000u), "HKEY_CLASSES_ROOT"),
@@ -701,6 +843,6 @@ internal static class RegistryPath
             "HKLM" or "HKEY_LOCAL_MACHINE" => (unchecked((nint)0x80000002u), "HKEY_LOCAL_MACHINE"),
             "HKU" or "HKEY_USERS" => (unchecked((nint)0x80000003u), "HKEY_USERS"),
             "HKCC" or "HKEY_CURRENT_CONFIG" => (unchecked((nint)0x80000005u), "HKEY_CURRENT_CONFIG"),
-            _ => throw new ArgumentException($"Unsupported registry root '{rootName}'. Use HKCU, HKLM, HKCR, HKU, or HKCC.")
+            _ => null
         };
 }
