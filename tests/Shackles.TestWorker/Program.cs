@@ -1,11 +1,13 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using Shackles.JobObjects;
 
 namespace Shackles.TestWorker;
 
-internal static class Program
+internal static partial class Program
 {
     private const string CreateNamedJobOwnerMode = "--create-named-job-owner";
+    private const string WriteCommandLineMode = "--write-command-line";
     private static long _counter;
 
     private static int Main(string[] arguments)
@@ -13,6 +15,13 @@ internal static class Program
         if (arguments is [CreateNamedJobOwnerMode, var jobName])
         {
             return RunNamedJobOwner(jobName);
+        }
+
+        if (arguments is [WriteCommandLineMode, var outputPath, ..])
+        {
+            // Environment.CommandLine is re-quoted from argv; the test needs the raw native text.
+            File.WriteAllText(outputPath, Marshal.PtrToStringUni(GetCommandLineW()));
+            return 0;
         }
 
         if (arguments.Length != 0)
@@ -49,4 +58,7 @@ internal static class Program
         Console.Out.Flush();
         return detachError is null ? 0 : 3;
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetCommandLineW();
 }

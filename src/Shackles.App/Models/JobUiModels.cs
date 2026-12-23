@@ -89,6 +89,6 @@ internal sealed record AssignmentOutcome(
     public string Status => Succeeded ? "Assigned" : WasAttempted ? "Failed" : "Not attempted";
 }
 
-internal sealed record LaunchRequest(string FileName, IReadOnlyList<string> Arguments, string? WorkingDirectory);
+internal sealed record LaunchRequest(string FileName, string Arguments, string? WorkingDirectory);
 
 internal sealed record LaunchOutcome(int ProcessId, string ProcessName);

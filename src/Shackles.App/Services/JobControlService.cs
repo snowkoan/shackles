@@ -124,7 +124,7 @@ internal sealed class JobControlService : IJobControlService
             ArgumentNullException.ThrowIfNull(request);
             var launched = _job.LaunchProcess(new Core.ProcessLaunchOptions(request.FileName)
             {
-                Arguments = request.Arguments,
+                ArgumentText = request.Arguments,
                 WorkingDirectory = request.WorkingDirectory
             });
             return new LaunchOutcome(launched.ProcessId, ReadProcessName(launched.ProcessId));

@@ -31,7 +31,7 @@ public sealed class JobOperationRegressionTests
         using var job = CreateJob(session);
         using var main = new MainViewModel(new FakeService(session), () => throw new InvalidOperationException("process list unavailable"));
 
-        var result = await main.LaunchProcessAsync(job, new("worker.exe", [], null));
+        var result = await main.LaunchProcessAsync(job, new("worker.exe", string.Empty, null));
 
         Assert.IsNotNull(result);
         Assert.AreEqual(42, result.ProcessId);
@@ -48,7 +48,7 @@ public sealed class JobOperationRegressionTests
         var session = new FakeSession();
         using var job = CreateJob(session);
         using var main = new MainViewModel(new FakeService(session), () => []);
-        Assert.IsNotNull(await main.LaunchProcessAsync(job, new("worker.exe", [], null)));
+        Assert.IsNotNull(await main.LaunchProcessAsync(job, new("worker.exe", string.Empty, null)));
         StringAssert.Contains(main.StatusMessage, "Launched worker");
         Assert.IsFalse(main.StatusIsError);
     }
@@ -100,7 +100,7 @@ public sealed class JobOperationRegressionTests
         var session = new FakeSession { LaunchError = new InvalidOperationException("launch rejected") };
         using var job = CreateJob(session);
         using var main = new MainViewModel(new FakeService(session), () => []);
-        Assert.IsNull(await main.LaunchProcessAsync(job, new("worker.exe", [], null)));
+        Assert.IsNull(await main.LaunchProcessAsync(job, new("worker.exe", string.Empty, null)));
         Assert.IsTrue(main.StatusIsError);
         Assert.AreEqual("launch rejected", main.StatusMessage);
         Assert.AreEqual(0, session.SnapshotCalls);

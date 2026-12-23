@@ -25,10 +25,13 @@ internal static class JobValidation
             throw new ArgumentException($"A job name cannot exceed {maximumJobNameLength} characters.", parameterName);
         }
 
-        var unqualifiedName = name.StartsWith("Global\\", StringComparison.Ordinal) ||
-                              name.StartsWith("Local\\", StringComparison.Ordinal)
-            ? name[7..]
-            : name;
+        const string globalPrefix = "Global\\";
+        const string localPrefix = "Local\\";
+        var unqualifiedName = name.StartsWith(globalPrefix, StringComparison.Ordinal)
+            ? name[globalPrefix.Length..]
+            : name.StartsWith(localPrefix, StringComparison.Ordinal)
+                ? name[localPrefix.Length..]
+                : name;
         if (string.IsNullOrWhiteSpace(unqualifiedName) || unqualifiedName.Contains('\\', StringComparison.Ordinal))
         {
             throw new ArgumentException(

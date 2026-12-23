@@ -42,7 +42,14 @@ public sealed record ProcessAssignmentResult(
 
 public sealed record ProcessLaunchOptions(string FileName)
 {
+    /// <summary>Arguments quoted individually for CommandLineToArgvW parsing. Cannot be combined with ArgumentText.</summary>
     public IReadOnlyList<string> Arguments { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Argument text appended unchanged after the quoted executable path, so the target receives exactly
+    /// what the user typed. Cannot be combined with a non-empty Arguments list.
+    /// </summary>
+    public string? ArgumentText { get; init; }
 
     public string? WorkingDirectory { get; init; }
 

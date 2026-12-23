@@ -175,10 +175,9 @@ internal sealed class JobViewModel : ObservableObject, IDisposable
 
     public async Task<LaunchOutcome> LaunchProcessAsync(LaunchRequest request)
     {
-        var capturedRequest = request with { Arguments = request.Arguments.ToArray() };
         return await RunExclusiveAsync(async () =>
         {
-            var outcome = await Task.Run(() => _session.LaunchProcess(capturedRequest)).ConfigureAwait(true);
+            var outcome = await Task.Run(() => _session.LaunchProcess(request)).ConfigureAwait(true);
             LastOperationFailed = false;
             LastOperationMessage = $"Launched {outcome.ProcessName} (PID {outcome.ProcessId}) inside the job.";
             await RefreshAfterMutationAsync(reloadEditor: false).ConfigureAwait(true);
