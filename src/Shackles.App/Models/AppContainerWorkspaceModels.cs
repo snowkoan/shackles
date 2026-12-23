@@ -181,8 +181,10 @@ internal sealed class AppContainerSandboxDraft
     }
 }
 
-internal sealed class AppContainerFileGrantDraft
+internal sealed class AppContainerFileGrantDraft : ObservableObject
 {
+    private int _accessIndex;
+
     internal AppContainerFileGrantDraft(
         string path,
         bool isDirectory,
@@ -190,7 +192,7 @@ internal sealed class AppContainerFileGrantDraft
     {
         Path = path;
         IsDirectory = isDirectory;
-        AccessIndex = accessIndex;
+        _accessIndex = accessIndex;
     }
 
     public string Path { get; }
@@ -199,7 +201,11 @@ internal sealed class AppContainerFileGrantDraft
 
     public string KindText => IsDirectory ? "Folder" : "File";
 
-    public int AccessIndex { get; set; }
+    public int AccessIndex
+    {
+        get => _accessIndex;
+        set => SetProperty(ref _accessIndex, value);
+    }
 }
 
 internal sealed class AppContainerRegistryGrantDraft : ObservableObject
@@ -222,13 +228,25 @@ internal sealed class AppContainerRegistryGrantDraft : ObservableObject
     public int AccessIndex
     {
         get => _accessIndex;
-        set => SetProperty(ref _accessIndex, value, nameof(Summary));
+        set
+        {
+            if (SetProperty(ref _accessIndex, value))
+            {
+                OnPropertyChanged(nameof(Summary));
+            }
+        }
     }
 
     public int ViewIndex
     {
         get => _viewIndex;
-        set => SetProperty(ref _viewIndex, value, nameof(Summary));
+        set
+        {
+            if (SetProperty(ref _viewIndex, value))
+            {
+                OnPropertyChanged(nameof(Summary));
+            }
+        }
     }
 
     public string Summary =>

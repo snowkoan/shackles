@@ -12,6 +12,8 @@ internal static class SandboxLaunchValidation
         TextBox workingDirectoryInput,
         Action<string> showNotice)
     {
+        executablePath = PathInput.Clean(executablePath);
+        workingDirectory = PathInput.Clean(workingDirectory);
         if (string.IsNullOrWhiteSpace(executablePath))
         {
             showNotice("Choose an executable to launch.");
@@ -23,7 +25,7 @@ internal static class SandboxLaunchValidation
         {
             if (!File.Exists(Path.GetFullPath(executablePath)))
             {
-                showNotice("The selected executable no longer exists.");
+                showNotice("The selected executable does not exist.");
                 executableInput.Focus();
                 return false;
             }
@@ -31,7 +33,7 @@ internal static class SandboxLaunchValidation
             if (!string.IsNullOrWhiteSpace(workingDirectory) &&
                 !Directory.Exists(Path.GetFullPath(workingDirectory)))
             {
-                showNotice("The selected working directory no longer exists.");
+                showNotice("The selected working directory does not exist.");
                 workingDirectoryInput.Focus();
                 return false;
             }

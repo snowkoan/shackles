@@ -194,7 +194,13 @@ internal sealed class ExperimentalSandboxFileRuleDraft : ObservableObject
     public int AccessIndex
     {
         get => _accessIndex;
-        set => SetProperty(ref _accessIndex, value, nameof(AccessSummary));
+        set
+        {
+            if (SetProperty(ref _accessIndex, value))
+            {
+                OnPropertyChanged(nameof(AccessSummary));
+            }
+        }
     }
 
     public string AccessSummary =>
