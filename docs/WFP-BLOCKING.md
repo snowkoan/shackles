@@ -21,18 +21,19 @@ and local interface. It does not otherwise isolate or launch the application.
 - Only one active Shackles WFP session is supported. Its private provider and
   sublayer keys intentionally make a second active session fail clearly.
 
-If the current Shackles window is not running at high integrity, the workspace
-stays locked and offers **Open WFP Blocking as administrator**. That opens a
-separate elevated copy directly on the WFP workspace, following the same model
-as WESP Blocking. Elevating with another account means that account is the
+If the current Shackles window is not elevated (its token is not an
+administrator token), the workspace stays locked and offers **Open WFP Blocking
+as administrator**. That opens a separate elevated copy directly on the WFP
+workspace, following the same model as WESP Blocking. Elevating with another account means that account is the
 "current user" for user-scoped WFP rules.
 
 ## Basic usage
 
 1. Open **WFP Blocking**. If the workspace is locked, select **Open WFP
    Blocking as administrator** and continue in the elevated window.
-2. Browse for an executable or enter its full path. The file must exist when the
-   rule is added.
+2. Browse for an executable or enter its full path. A path pasted with
+   surrounding quotes, such as from Explorer's **Copy as path**, is accepted.
+   The file must exist when the rule is added.
 3. Select inbound and/or outbound flow authorization, IPv4 and/or IPv6, and
    whether the rule is limited to the current user. An all-users rule requires
    an additional confirmation.
@@ -60,10 +61,10 @@ combined with logical **AND**. An omitted optional field is not constrained.
 | Direction | Outbound, inbound, or both. |
 | IP version | IPv4, IPv6, or both. |
 | Protocol | Any, TCP, UDP, or best-effort ICMP. ICMP maps to protocol 1 for IPv4 and 58 for IPv6, but only when Windows attributes the operation to the selected application identity. |
-| Local network | One IPv4/IPv6 address or CIDR prefix, such as `192.0.2.10` or `2001:db8::/32`. A bare address becomes `/32` or `/128`. |
-| Remote network | One IPv4/IPv6 address or CIDR prefix, with the same normalization as the local network. |
-| Local port | One exact port, available only for TCP or UDP. |
-| Remote port | One exact port, available only for TCP or UDP. |
+| Local network | One IPv4/IPv6 address or CIDR prefix, such as `192.0.2.10` or `2001:db8::/32`. A bare address becomes `/32` or `/128`. IPv4 must be written as four decimal octets; short forms such as `172.16` and leading zeros such as `010.0.0.1` are rejected rather than reinterpreted. IPv6 must be written without brackets or a port, so `[2001:db8::1]:443` is rejected. The prefix length must be plain decimal digits. |
+| Remote network | One IPv4/IPv6 address or CIDR prefix, with the same format rules and normalization as the local network. |
+| Local port | One exact port from 1 through 65535, available only for TCP or UDP. |
+| Remote port | One exact port from 1 through 65535, available only for TCP or UDP. |
 | Interface | One local network-interface LUID selected from the interfaces Windows currently reports. |
 | User | The account running the elevated Shackles process by default, or all users when **Current user only** is cleared. |
 
@@ -191,6 +192,9 @@ Normal and abnormal cleanup intentionally overlap:
    warnings; application shutdown performs the same best-effort sequence before
    process exit.
 2. If explicit deletion fails, closing the engine remains a cleanup backstop.
+   If Windows does not confirm that the engine session closed, Shackles keeps
+   the session so **Close session** can retry, reports that cleanup needs
+   attention, and does not add new rules until the session closes.
 3. If Shackles crashes or is terminated, RPC rundown ends the dynamic session
    and BFE automatically deletes all objects owned by it. The rules do not
    survive that session, a BFE restart, or a reboot.

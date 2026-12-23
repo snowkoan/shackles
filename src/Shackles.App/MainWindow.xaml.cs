@@ -53,7 +53,7 @@ public sealed partial class MainWindow : Window, IDisposable
         string description;
         try
         {
-            if (!WfpSupport.IsCurrentProcessHighIntegrity())
+            if (!WfpSupport.IsCurrentProcessElevated())
             {
                 return;
             }

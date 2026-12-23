@@ -68,7 +68,7 @@ public sealed record WfpNetworkInterface(
 
 public sealed record WfpSupportInfo(
     bool IsAvailable,
-    bool IsHighIntegrity,
+    bool IsElevated,
     string Summary);
 
 public sealed record WfpCloseResult(

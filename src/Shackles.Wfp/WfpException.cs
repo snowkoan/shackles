@@ -6,7 +6,7 @@ namespace Shackles.Wfp;
 public enum WfpOperation
 {
     CheckSupport,
-    CheckIntegrity,
+    CheckElevation,
     OpenEngine,
     InstallInfrastructure,
     AddRule,
