@@ -107,25 +107,111 @@ public sealed class SandboxSpecificationTests
     }
 
     [TestMethod]
-    public void NormalizeUsesMostRestrictiveExactPathRule()
+    public void NormalizeRejectsDuplicateUserRulePaths()
     {
         using var directories = TestDirectories.Create(1);
-        var normalized = SandboxPolicyNormalizer.Normalize(
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            SandboxPolicyNormalizer.Normalize(
+                new ExperimentalSandboxOptions
+                {
+                    DisplayName = "Duplicates",
+                    FileSystemRules =
+                    [
+                        new(directories.Paths[0], ExperimentalSandboxFileAccess.ReadWrite),
+                        new(
+                            directories.Paths[0].ToUpperInvariant() + Path.DirectorySeparatorChar,
+                            ExperimentalSandboxFileAccess.Deny)
+                    ]
+                }));
+
+        StringAssert.Contains(exception.Message, "more than once");
+    }
+
+    [TestMethod]
+    public void AutomaticGrantsNeverOverrideUserRules()
+    {
+        using var directories = TestDirectories.Create(3);
+        var policy = SandboxPolicyNormalizer.Normalize(
             new ExperimentalSandboxOptions
             {
                 DisplayName = "Precedence",
                 FileSystemRules =
                 [
-                    new(directories.Paths[0], ExperimentalSandboxFileAccess.ReadWrite),
-                    new(directories.Paths[0], ExperimentalSandboxFileAccess.ReadOnly),
-                    new(directories.Paths[0], ExperimentalSandboxFileAccess.Deny)
+                    new(directories.Paths[0], ExperimentalSandboxFileAccess.Deny),
+                    new(directories.Paths[1], ExperimentalSandboxFileAccess.ReadWrite)
                 ]
             });
 
-        Assert.HasCount(1, normalized.FileSystemRules);
+        var effective = SandboxPolicyNormalizer.AddAutomaticRules(
+            policy,
+            [
+                new(directories.Paths[0] + Path.DirectorySeparatorChar, ExperimentalSandboxFileAccess.ReadOnly),
+                new(directories.Paths[1], ExperimentalSandboxFileAccess.ReadOnly),
+                new(directories.Paths[2], ExperimentalSandboxFileAccess.ReadWrite),
+                new(directories.Paths[2], ExperimentalSandboxFileAccess.ReadOnly)
+            ]);
+
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                ExperimentalSandboxFileAccess.Deny,
+                ExperimentalSandboxFileAccess.ReadWrite,
+                ExperimentalSandboxFileAccess.ReadOnly
+            },
+            effective.FileSystemRules.Select(rule => rule.Access).ToArray());
+        CollectionAssert.AreEqual(
+            directories.Paths,
+            effective.FileSystemRules.Select(rule => rule.Path).ToArray());
+        Assert.HasCount(2, policy.FileSystemRules);
+    }
+
+    [TestMethod]
+    public void NormalizeRejectsUndefinedEnumValuesAndUnknownUiBits()
+    {
+        using var directories = TestDirectories.Create(1);
+
+        Assert.ThrowsExactly<ArgumentException>(() => SandboxPolicyNormalizer.Normalize(
+            new ExperimentalSandboxOptions
+            {
+                DisplayName = "Access",
+                FileSystemRules = [new(directories.Paths[0], (ExperimentalSandboxFileAccess)7)]
+            }));
+        Assert.ThrowsExactly<ArgumentException>(() => SandboxPolicyNormalizer.Normalize(
+            new ExperimentalSandboxOptions
+            {
+                DisplayName = "Integrity",
+                UseAppContainer = false,
+                IntegrityLevel = (ExperimentalSandboxIntegrityLevel)42
+            }));
+        Assert.ThrowsExactly<ArgumentException>(() => SandboxPolicyNormalizer.Normalize(
+            new ExperimentalSandboxOptions
+            {
+                DisplayName = "Network",
+                NetworkMode = (ExperimentalSandboxNetworkMode)9
+            }));
+        var uiException = Assert.ThrowsExactly<ArgumentException>(() =>
+            SandboxPolicyNormalizer.Normalize(
+                new ExperimentalSandboxOptions
+                {
+                    DisplayName = "UI",
+                    UiRestrictions = ExperimentalSandboxUiRestrictions.Desktop |
+                                     (ExperimentalSandboxUiRestrictions)0x1000
+                }));
+        StringAssert.Contains(uiException.Message, "0x1000");
+
+        var allKnown = Enum.GetValues<ExperimentalSandboxUiRestrictions>()
+            .Aggregate((all, restriction) => all | restriction);
         Assert.AreEqual(
-            ExperimentalSandboxFileAccess.Deny,
-            normalized.FileSystemRules[0].Access);
+            allKnown,
+            SandboxPolicyNormalizer.Normalize(
+                new ExperimentalSandboxOptions
+                {
+                    DisplayName = "Known UI",
+                    UseAppContainer = false,
+                    IntegrityLevel = ExperimentalSandboxIntegrityLevel.Untrusted,
+                    UiRestrictions = allKnown
+                }).UiRestrictions);
     }
 
     private readonly struct FlatTable

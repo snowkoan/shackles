@@ -307,6 +307,50 @@ public sealed class ExperimentalInstanceTabTests
         });
     }
 
+    [TestMethod]
+    public async Task CloseAllWarningsNameTheSandboxWithoutRepeatingTheWorkspace()
+    {
+        await SandboxWorkspaceLifecycleTests.OnUi(async () =>
+        {
+            var manager = NewManager();
+            var sandbox = new ExperimentalSandbox(new SandboxIdentity("Fake busy profile", null),
+                new ExperimentalSandboxOptions { DisplayName = "Busy sandbox", UseAppContainer = false },
+                () => "Profile is temporarily busy.", profileMayExist: true);
+            manager.TrackSandbox(sandbox);
+            using var view = new ExperimentalSandboxWorkspaceView(() => manager);
+            await view.InitializeAsync();
+
+            var warning = (await view.CloseAllAsync()).Single();
+
+            Assert.AreEqual(
+                "Sandbox 'Busy sandbox': Profile is temporarily busy. A descendant may still be using the profile.",
+                warning);
+        });
+    }
+
+    [TestMethod]
+    public async Task SupportDetailsNameEveryCheckedFeatureGate()
+    {
+        await SandboxWorkspaceLifecycleTests.OnUi(async () =>
+        {
+            using var view = new ExperimentalSandboxWorkspaceView(() => new ExperimentalSandboxManager(() => new(
+                ExperimentalSandboxAvailability.FeatureDisabled, "Windows does not advertise process creation.",
+                new Version(10, 0), null, true, true, 0, null,
+                [
+                    new(61389575, "BaseContainer core", ExperimentalFeatureConfigurationState.Enabled, 8),
+                    new(61155944, "BaseContainer sandbox specification", ExperimentalFeatureConfigurationState.Enabled, 8),
+                    new(48433719, "UxAccOptimization", ExperimentalFeatureConfigurationState.Disabled, 0)
+                ])));
+            await view.InitializeAsync();
+
+            var features = Control<TextBlock>(view, "FeatureStateText").Text;
+            StringAssert.Contains(features, "61389575 core — enabled (user override)");
+            StringAssert.Contains(features, "61155944 specification — enabled (user override)");
+            StringAssert.Contains(features, "48433719 UxAccOptimization — disabled (image default)");
+            Assert.AreEqual("Installed, but unavailable", Control<TextBlock>(view, "SupportStateText").Text);
+        });
+    }
+
     private static ExperimentalSandboxManager NewManager() => new(() => new ExperimentalSandboxSupport(
         ExperimentalSandboxAvailability.Available, "Fake support", new Version(10, 0), null, true, false, null, null, []));
 

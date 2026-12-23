@@ -4,37 +4,53 @@ using Shackles.Internal;
 
 namespace Shackles.ExperimentalSandboxes.Internal;
 
+internal delegate TrackedSandboxProcess SandboxProcessLauncher(
+    SandboxIdentity identity,
+    ExperimentalSandboxOptions sandboxOptions,
+    ExperimentalSandboxLaunchOptions launchOptions,
+    IReadOnlyList<string> initialWarnings);
+
 internal static class SandboxLauncher
 {
     private const uint TokenQuery = 0x0008;
     private const int ErrorNotSupported = 50;
 
-    internal static unsafe TrackedSandboxProcess Launch(
+    internal static TrackedSandboxProcess Launch(
         SandboxIdentity identity,
         ExperimentalSandboxOptions sandboxOptions,
         ExperimentalSandboxLaunchOptions launchOptions,
-        IReadOnlyList<string> initialWarnings)
+        IReadOnlyList<string> initialWarnings) =>
+        Launch(
+            identity,
+            sandboxOptions,
+            launchOptions,
+            initialWarnings,
+            SandboxSupportProbe.Probe,
+            SandboxNativeApi.TryLoad);
+
+    internal static TrackedSandboxProcess Launch(
+        SandboxIdentity identity,
+        ExperimentalSandboxOptions sandboxOptions,
+        ExperimentalSandboxLaunchOptions launchOptions,
+        IReadOnlyList<string> initialWarnings,
+        Func<ExperimentalSandboxSupport> probe,
+        SandboxNativeApiLoader load)
     {
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(sandboxOptions);
         ArgumentNullException.ThrowIfNull(launchOptions);
+        ArgumentNullException.ThrowIfNull(probe);
+        ArgumentNullException.ThrowIfNull(load);
         var executablePath = ValidateExecutable(launchOptions.FileName);
         var workingDirectory = ResolveWorkingDirectory(
             launchOptions.WorkingDirectory,
             executablePath,
             sandboxOptions.FileSystemRules);
-        var arguments = launchOptions.Arguments ??
-            throw new ArgumentException(
-                "Arguments cannot be null.",
-                nameof(launchOptions));
-        if (arguments.Contains('\0'))
-        {
-            throw new ArgumentException(
-                "Arguments cannot contain a null character.",
-                nameof(launchOptions));
-        }
+        var commandLine = WindowsArgumentQuoting.BuildCommandLine(
+            executablePath,
+            launchOptions.Arguments);
 
-        var support = SandboxSupportProbe.Probe();
+        var support = probe();
         if (!support.IsAvailable)
         {
             throw new ExperimentalSandboxException(
@@ -43,8 +59,9 @@ internal static class SandboxLauncher
                 support.ProbeErrorCode);
         }
 
+        EnsurePolicyIsAdvertised(sandboxOptions, support);
         var specification = SandboxSpecificationSerializer.Serialize(sandboxOptions);
-        if (!SandboxNativeApi.TryLoad(
+        if (!load(
                 out var loaded,
                 out var failure,
                 out _,
@@ -56,7 +73,6 @@ internal static class SandboxLauncher
         }
 
         using var api = loaded!;
-        var warnings = initialWarnings.ToList();
         nint environment = 0;
         SafeProcessHandle? process = null;
         SafeThreadHandle? thread = null;
@@ -69,37 +85,29 @@ internal static class SandboxLauncher
                 creationFlags |= ProcessCreationFlags.UnicodeEnvironment;
             }
 
-            var processInformation = InvokeCreate(
-                api.Create,
-                executablePath,
-                arguments,
-                workingDirectory,
-                identity.ProfileName,
-                specification,
-                creationFlags,
-                environment,
-                out var error);
-            if (processInformation.Process == 0 &&
-                environment != 0 &&
-                error == ErrorNotSupported)
-            {
-                warnings.Add(
-                    "This Windows build rejected an explicit environment block; " +
-                    "the launch was retried with the caller's inherited environment.");
-                processInformation = InvokeCreate(
-                    api.Create,
-                    executablePath,
-                    arguments,
+            if (!api.TryCreateProcess(
+                    commandLine,
                     workingDirectory,
                     identity.ProfileName,
                     specification,
-                    ProcessCreationFlags.None,
-                    0,
-                    out error);
-            }
-
-            if (processInformation.Process == 0)
+                    creationFlags,
+                    environment,
+                    out var processInformation,
+                    out var error))
             {
+                if (environment != 0 && error == ErrorNotSupported)
+                {
+                    throw new ExperimentalSandboxException(
+                        ExperimentalSandboxOperation.CreateProcess,
+                        "Windows rejected the launch with the minimal environment " +
+                        "(ERROR_NOT_SUPPORTED). This build may not accept an explicit " +
+                        "environment block for sandboxed processes. The process was not " +
+                        "started, and Shackles did not fall back to its own inherited " +
+                        "environment. Turn off the minimal environment to launch with the " +
+                        "inherited environment.",
+                        error);
+                }
+
                 throw ExperimentalSandboxException.FromWin32(
                     ExperimentalSandboxOperation.CreateProcess,
                     error,
@@ -112,7 +120,7 @@ internal static class SandboxLauncher
             var result = new ExperimentalSandboxLaunchResult(
                 checked((int)processInformation.ProcessId),
                 ReadCreationTime(process),
-                warnings.ToArray());
+                initialWarnings.ToArray());
             var tracked = new TrackedSandboxProcess(process, result);
             process = null;
             return tracked;
@@ -133,48 +141,28 @@ internal static class SandboxLauncher
         }
     }
 
-    private static unsafe NativeProcessInformation InvokeCreate(
-        CreateProcessInSandboxDelegate create,
-        string executablePath,
-        string arguments,
-        string workingDirectory,
-        string identity,
-        byte[] specification,
-        ProcessCreationFlags creationFlags,
-        nint environment,
-        out int error)
+    private static void EnsurePolicyIsAdvertised(
+        ExperimentalSandboxOptions options,
+        ExperimentalSandboxSupport support)
     {
-        var commandLine = string.Concat(
-            WindowsArgumentQuoting.QuoteArgument(executablePath),
-            string.IsNullOrWhiteSpace(arguments) ? string.Empty : " " + arguments,
-            '\0').ToCharArray();
-        var startupInfo = new NativeStartupInfo
+        if (support.FileSystemDenySupportKnown &&
+            !support.SupportsFileSystemDeny &&
+            options.FileSystemRules.Any(rule =>
+                rule.Access == ExperimentalSandboxFileAccess.Deny))
         {
-            Size = checked((uint)sizeof(NativeStartupInfo))
-        };
-        var processInformation = new NativeProcessInformation();
-        fixed (char* commandLinePointer = commandLine)
-        fixed (char* workingDirectoryPointer = workingDirectory)
-        fixed (char* identityPointer = identity)
-        fixed (byte* specificationPointer = specification)
+            throw new ExperimentalSandboxException(
+                ExperimentalSandboxOperation.ValidatePolicy,
+                "Windows does not advertise native filesystem deny rules on this " +
+                "build (support bit 0x2). Remove the deny rules before launching.");
+        }
+
+        if (options.NetworkMode == ExperimentalSandboxNetworkMode.Proxy &&
+            !support.SupportsLegacyProxy)
         {
-            Marshal.SetLastPInvokeError(0);
-            var result = create(
-                0,
-                commandLinePointer,
-                0,
-                0,
-                0,
-                creationFlags,
-                environment,
-                (nint)workingDirectoryPointer,
-                &startupInfo,
-                (nint)identityPointer,
-                specificationPointer,
-                checked((uint)specification.Length),
-                &processInformation);
-            error = Marshal.GetLastPInvokeError();
-            return result != 0 ? processInformation : default;
+            throw new ExperimentalSandboxException(
+                ExperimentalSandboxOperation.ValidatePolicy,
+                "Windows does not advertise proxy network policy on this build " +
+                "(support bit 0x4). Block or allow direct network traffic instead.");
         }
     }
 
@@ -216,6 +204,17 @@ internal static class SandboxLauncher
         }
 
         var path = Path.GetFullPath(fileName);
+        var extension = Path.GetExtension(path);
+        if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                "Batch scripts (.bat and .cmd) cannot be launched directly because " +
+                "Windows runs them through cmd.exe, which uses different quoting " +
+                "rules. Launch cmd.exe with /c and the script instead.",
+                nameof(fileName));
+        }
+
         return File.Exists(path)
             ? path
             : throw new FileNotFoundException("The executable was not found.", path);
@@ -243,7 +242,8 @@ internal static class SandboxLauncher
         }
 
         var granted = rules.FirstOrDefault(rule =>
-            rule.Access != ExperimentalSandboxFileAccess.Deny &&
+            (rule.Access is ExperimentalSandboxFileAccess.ReadWrite
+                or ExperimentalSandboxFileAccess.ReadOnly) &&
             Directory.Exists(rule.Path));
         return granted?.Path ??
                Path.GetDirectoryName(executablePath) ??
