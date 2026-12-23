@@ -8,6 +8,9 @@ namespace Shackles.Wesp.Internal;
 internal static class WespProcessLauncher
 {
     private const uint ResumeFailed = uint.MaxValue;
+    private const uint WaitObject0 = 0;
+    private const uint WaitTimeout = 258;
+    private const uint UnstartedProcessExitWaitMilliseconds = 2_000;
 
     internal static TrackedWespProcess Launch(
         nint client,
@@ -25,8 +28,47 @@ internal static class WespProcessLauncher
                 "An active WESP policy can launch only the executable it was created for. Close it before choosing another executable.");
         }
 
-        var arguments = options.Arguments ??
+        var commandLineText = BuildCommandLine(executablePath, options.Arguments);
+        var workingDirectory = WespPolicyNormalizer.NormalizeWorkingDirectory(
+            options.WorkingDirectory,
+            executablePath);
+
+        WespDesktopShell? shell = null;
+        try
+        {
+            var tokenMode = WespLaunchTokenSelector.Choose(
+                options.LaunchElevated,
+                WespProcessTokenReader.ReadCurrentProcess(),
+                () => (shell = WespDesktopShell.Open(ProcessAccessRights.CreateProcess)).Observation);
+            var parentProcess = tokenMode == WespLaunchTokenMode.DesktopUserToken
+                ? shell?.Process ?? throw new InvalidOperationException("The desktop shell handle is not open.")
+                : null;
+            var created = WespSuspendedProcessFactory.Create(
+                executablePath,
+                commandLineText,
+                workingDirectory,
+                parentProcess);
+            return TagAndResume(
+                client,
+                policyId,
+                created,
+                tokenMode,
+                shell?.Observation.ProcessId ?? 0,
+                out result);
+        }
+        finally
+        {
+            shell?.Dispose();
+        }
+    }
+
+    internal static string BuildCommandLine(string executablePath, string? arguments)
+    {
+        if (arguments is null)
+        {
             throw new WespException(WespOperation.ValidatePolicy, "Arguments cannot be null.");
+        }
+
         if (arguments.Contains('\0'))
         {
             throw new WespException(
@@ -34,51 +76,78 @@ internal static class WespProcessLauncher
                 "Arguments cannot contain a null character.");
         }
 
-        var commandLineText = string.Concat(
-            QuoteArgument(executablePath),
-            string.IsNullOrWhiteSpace(arguments) ? string.Empty : " " + arguments);
-        if (commandLineText.Length >= 32767)
+        try
+        {
+            return WindowsArgumentQuoting.BuildCommandLine(executablePath, arguments);
+        }
+        catch (ArgumentException exception)
         {
             throw new WespException(
                 WespOperation.ValidatePolicy,
-                "The command line is too long for Windows.");
+                $"The command line is too long for Windows. It can have at most {WindowsArgumentQuoting.MaximumCommandLineLength:N0} characters, including the quoted executable path.",
+                innerException: exception);
+        }
+    }
+
+    internal static string QuoteArgument(string value) => WindowsArgumentQuoting.QuoteArgument(value);
+
+    // Returns null when the process is gone; otherwise text for the user, because
+    // a process that stays suspended must be ended by hand.
+    internal static string? TerminateUnstartedProcess(
+        IWespTrackedProcessHandle process,
+        int processId,
+        uint waitMilliseconds = UnstartedProcessExitWaitMilliseconds)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        const string manualCleanup = "It may remain suspended until you end it in Task Manager.";
+        if (!process.IsUsable)
+        {
+            return $"Shackles could not end the suspended process (PID {processId}) because its handle is no longer usable. {manualCleanup}";
         }
 
-        var commandLine = string.Concat(commandLineText, '\0').ToCharArray();
-        var workingDirectory = WespPolicyNormalizer.NormalizeWorkingDirectory(
-            options.WorkingDirectory,
-            executablePath);
-        var startupInfo = new NativeStartupInfo
+        if (process.RequestTermination() is { } terminationError &&
+            process.Wait(0).Result != WaitObject0)
         {
-            Size = checked((uint)Marshal.SizeOf<NativeStartupInfo>())
+            return $"Shackles also could not end the suspended process (PID {processId}). {new Win32Exception(terminationError).Message} {manualCleanup}";
+        }
+
+        var wait = process.Wait(waitMilliseconds);
+        return wait.Result switch
+        {
+            WaitObject0 => null,
+            WaitTimeout =>
+                $"Windows accepted the request to end the suspended process (PID {processId}), but it had not exited after {waitMilliseconds:N0} ms. {manualCleanup}",
+            _ =>
+                $"Shackles could not confirm that the suspended process (PID {processId}) exited. {new Win32Exception(wait.ErrorCode).Message} {manualCleanup}"
         };
+    }
 
-        NativeProcessInformation processInformation;
-        unsafe
-        {
-            fixed (char* commandLineBuffer = commandLine)
-            {
-                if (!NativeMethods.CreateProcess(
-                        executablePath,
-                        commandLineBuffer,
-                        0,
-                        0,
-                        inheritHandles: false,
-                        ProcessCreationFlags.Suspended,
-                        0,
-                        workingDirectory,
-                        ref startupInfo,
-                        out processInformation))
-                {
-                    throw FromWin32(
-                        WespOperation.CreateProcess,
-                        "Windows could not create the process in a suspended state.");
-                }
-            }
-        }
+    internal static WespException WithCleanupFailure(Exception launchFailure, string cleanupFailure)
+    {
+        ArgumentNullException.ThrowIfNull(launchFailure);
+        ArgumentNullException.ThrowIfNull(cleanupFailure);
+        return launchFailure is WespException wespFailure
+            ? new WespException(
+                wespFailure.Operation,
+                $"{wespFailure.Detail} {cleanupFailure}",
+                wespFailure.NativeHResult,
+                launchFailure)
+            : new WespException(
+                WespOperation.CreateProcess,
+                $"{launchFailure.Message} {cleanupFailure}",
+                innerException: launchFailure);
+    }
 
-        SafeProcessHandle? process = new(processInformation.Process);
-        using var thread = new SafeThreadHandle(processInformation.Thread);
+    private static TrackedWespProcess TagAndResume(
+        nint client,
+        ulong policyId,
+        WespSuspendedProcess created,
+        WespLaunchTokenMode tokenMode,
+        int shellProcessId,
+        out WespLaunchResult result)
+    {
+        SafeProcessHandle? process = created.Process;
+        using var thread = created.Thread;
         var resumed = false;
         try
         {
@@ -97,7 +166,7 @@ internal static class WespProcessLauncher
             var creationTimeValue = creationTime.ToLong();
             WespProcessTagger.TagProcess(
                 client,
-                checked((uint)processInformation.ProcessId),
+                checked((uint)created.ProcessId),
                 policyId,
                 "the suspended process");
 
@@ -109,34 +178,42 @@ internal static class WespProcessLauncher
             }
 
             resumed = true;
-            var processId = checked((int)processInformation.ProcessId);
             result = new WespLaunchResult(
-                processId,
+                created.ProcessId,
                 creationTimeValue,
                 [
+                    WespLaunchTokenSelector.DescribeTokenMode(tokenMode, shellProcessId),
                     "WESP client-session rules remain active only while this policy is open in Shackles.",
                     "This proof of concept covers direct operations from the tagged process tree; inherited handles, path aliases, and brokered work remain outside its claim."
-                ]);
+                ])
+            {
+                TokenMode = tokenMode
+            };
             var tracked = new TrackedWespProcess(
                 process,
-                processId,
+                created.ProcessId,
                 creationTimeValue,
                 WespProcessOrigin.Launched);
             process = null;
             return tracked;
         }
-        finally
+        catch (Exception exception) when (!resumed && process is not null)
         {
-            if (!resumed && process is { IsClosed: false, IsInvalid: false })
+            var cleanupFailure = TerminateUnstartedProcess(
+                new WespNativeProcessHandle(process),
+                created.ProcessId);
+            if (cleanupFailure is null)
             {
-                _ = NativeMethods.TerminateProcess(process, 1);
+                throw;
             }
 
+            throw WithCleanupFailure(exception, cleanupFailure);
+        }
+        finally
+        {
             process?.Dispose();
         }
     }
-
-    internal static string QuoteArgument(string value) => WindowsArgumentQuoting.QuoteArgument(value);
 
     private static WespException FromWin32(WespOperation operation, string detail)
     {
@@ -146,5 +223,4 @@ internal static class WespProcessLauncher
             $"{detail} {new Win32Exception(error).Message}",
             unchecked((int)(0x80070000u | (uint)error)));
     }
-
 }

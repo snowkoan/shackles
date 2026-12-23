@@ -4,6 +4,8 @@ namespace Shackles.Wesp.Interop;
 
 internal enum NativeTokenInformationClass
 {
+    TokenUser = 1,
+    TokenElevation = 20,
     TokenIntegrityLevel = 25
 }
 
@@ -18,6 +20,12 @@ internal struct NativeSidAndAttributes
 internal struct NativeTokenMandatoryLabel
 {
     internal NativeSidAndAttributes Label;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeTokenUser
+{
+    internal NativeSidAndAttributes User;
 }
 
 internal enum EspComparisonType
@@ -169,6 +177,7 @@ internal enum EspVariantType
 [Flags]
 internal enum ProcessAccessRights : uint
 {
+    CreateProcess = 0x00000080,
     QueryLimitedInformation = 0x00001000,
     Synchronize = 0x00100000
 }
@@ -176,7 +185,8 @@ internal enum ProcessAccessRights : uint
 [Flags]
 internal enum ProcessCreationFlags : uint
 {
-    Suspended = 0x00000004
+    Suspended = 0x00000004,
+    ExtendedStartupInfoPresent = 0x00080000
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -440,6 +450,13 @@ internal struct NativeStartupInfo
     internal nint StandardInput;
     internal nint StandardOutput;
     internal nint StandardError;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStartupInfoEx
+{
+    internal NativeStartupInfo StartupInfo;
+    internal nint AttributeList;
 }
 
 [StructLayout(LayoutKind.Sequential)]

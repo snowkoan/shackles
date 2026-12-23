@@ -80,12 +80,12 @@ public sealed class WespSupportTests
     }
 
     [TestMethod]
-    public void BlockedFileRequiresOnlyFileSpecificExports()
+    public void BlockedFileAlsoRequiresGenericFilterExportForAncestorRenameRules()
     {
         var exports = WespSupport.GetRequiredExports(CreatePolicy(
             blockedFiles: [@"C:\blocked"]));
 
-        AssertResourceExports(exports, file: true, registry: false, generic: false);
+        AssertResourceExports(exports, file: true, registry: false, generic: true);
     }
 
     [TestMethod]

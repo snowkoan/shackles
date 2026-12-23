@@ -94,7 +94,10 @@ public static class WespSupport
             requiredExports.UnionWith(RegistryExports);
         }
 
-        if (policy.ReadOnlyFilePaths.Count != 0 ||
+        // Blocked and read-only folders both install ancestor rename rules whose
+        // information-class filters are integer filters.
+        if (policy.BlockedFilePaths.Count != 0 ||
+            policy.ReadOnlyFilePaths.Count != 0 ||
             policy.ReadOnlyRegistryKeys.Count != 0)
         {
             requiredExports.Add("EspCreateFilter");
@@ -130,7 +133,8 @@ public static class WespSupport
             AppContext.BaseDirectory,
             Environment.SystemDirectory,
             File.Exists,
-            path => ProbeClientLibrary(path, requiredExports, missingExportSummary));
+            path => ProbeClientLibrary(path, requiredExports, missingExportSummary),
+            WespClientLibrary.Shared.LoadedPath);
     }
 
     internal static WespSupportInfo ProbeLibrarySearch(
@@ -138,7 +142,8 @@ public static class WespSupport
         string appBaseDirectory,
         string systemDirectory,
         Func<string, bool> fileExists,
-        Func<string, WespSupportInfo> inspectLibrary)
+        Func<string, WespSupportInfo> inspectLibrary,
+        string? loadedLibraryPath = null)
     {
         try
         {
@@ -146,13 +151,28 @@ public static class WespSupport
             var useFirstPath = searchPaths.Count == 1 || fileExists(searchPaths[0]);
             var libraryPath = useFirstPath ? searchPaths[0] : searchPaths[1];
             IReadOnlyList<string> checkedPaths = useFirstPath ? [libraryPath] : searchPaths;
-            var result = fileExists(libraryPath)
-                ? inspectLibrary(libraryPath)
-                : new WespSupportInfo(
+            WespSupportInfo result;
+            if (!fileExists(libraryPath))
+            {
+                result = new WespSupportInfo(
                     WespAvailability.ClientLibraryMissing,
                     $"The WESP client DLL was not found at '{libraryPath}'.",
                     libraryPath,
                     Array.Empty<string>());
+            }
+            else if (WespClientLibrary.DescribeConflict(loadedLibraryPath, libraryPath) is { } conflict)
+            {
+                result = new WespSupportInfo(
+                    WespAvailability.ClientLibraryRestartRequired,
+                    conflict,
+                    libraryPath,
+                    Array.Empty<string>());
+            }
+            else
+            {
+                result = inspectLibrary(libraryPath);
+            }
+
             return result with { CheckedClientLibraryPaths = checkedPaths };
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)

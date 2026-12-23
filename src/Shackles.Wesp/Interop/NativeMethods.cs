@@ -7,14 +7,17 @@ internal static class NativeMethods
     internal const string WespLibrary = "espclient.dll";
     private const string Kernel32 = "kernel32.dll";
     private const string Advapi32 = "advapi32.dll";
+    private const string User32 = "user32.dll";
 
     static NativeMethods()
     {
+        // The runtime asks the resolver separately for each import. Every
+        // espclient import must bind to the one copy loaded by this process.
         NativeLibrary.SetDllImportResolver(
             typeof(NativeMethods).Assembly,
             static (libraryName, _, _) =>
                 string.Equals(libraryName, WespLibrary, StringComparison.OrdinalIgnoreCase)
-                    ? NativeLibrary.Load(WespClientLibrary.GetCandidatePath())
+                    ? WespClientLibrary.Shared.GetOrLoad(WespClientLibrary.GetCandidatePath)
                     : 0);
     }
 
@@ -169,6 +172,48 @@ internal static class NativeMethods
         ref NativeStartupInfo startupInfo,
         out NativeProcessInformation processInformation);
 
+    [DllImport(Kernel32, EntryPoint = "CreateProcessW", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern unsafe bool CreateProcess(
+        string applicationName,
+        char* commandLine,
+        nint processAttributes,
+        nint threadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        ProcessCreationFlags creationFlags,
+        nint environment,
+        string currentDirectory,
+        ref NativeStartupInfoEx startupInfo,
+        out NativeProcessInformation processInformation);
+
+    [DllImport(Kernel32, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool InitializeProcThreadAttributeList(
+        nint attributeList,
+        int attributeCount,
+        int flags,
+        ref nint size);
+
+    [DllImport(Kernel32, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UpdateProcThreadAttribute(
+        nint attributeList,
+        uint flags,
+        nint attribute,
+        nint value,
+        nint size,
+        nint previousValue,
+        nint returnSize);
+
+    [DllImport(Kernel32)]
+    internal static extern void DeleteProcThreadAttributeList(nint attributeList);
+
+    [DllImport(User32)]
+    internal static extern nint GetShellWindow();
+
+    [DllImport(User32, SetLastError = true)]
+    internal static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
     [DllImport(Kernel32, SetLastError = true)]
     internal static extern uint ResumeThread(SafeThreadHandle thread);
 
@@ -205,6 +250,13 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool OpenProcessToken(
         nint process,
+        uint desiredAccess,
+        out nint token);
+
+    [DllImport(Advapi32, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool OpenProcessToken(
+        SafeProcessHandle process,
         uint desiredAccess,
         out nint token);
 

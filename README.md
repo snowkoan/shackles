@@ -150,10 +150,10 @@ dotnet publish src\Shackles.App\Shackles.App.csproj `
 
 The **Windows Endpoint Security Platform (WESP)** is a preview Windows
 enforcement framework. Shackles uses it as a deliberately small, default-allow
-blocking proof of concept: a launched or selected running program keeps the
-current user's normal access, and configured WESP rules subtract selected file,
-registry, and child-process operations. This is **WESP Blocking**, not a general
-sandbox.
+blocking proof of concept: a launched root starts with the signed-in user's
+standard (non-elevated) token, a selected running program keeps the token it
+already has, and configured WESP rules subtract selected file, registry, and
+child-process operations. This is **WESP Blocking**, not a general sandbox.
 
 See the [WESP Blocking design and usage guide](docs/WESP-BLOCKING.md) for the
 complete rule semantics, lifecycle, compatibility strategy, troubleshooting,
@@ -197,23 +197,29 @@ Windows Insider Beta enablement route and retail code-integrity requirements.
    `\\server\share`.
 3. On **Registry**, add a key as **Blocked** or **Read-only**. The key need not
    exist yet; HKCU, HKLM, HKCR, HKU, and canonical `\REGISTRY\MACHINE` or
-   `\REGISTRY\USER` paths are accepted.
+   `\REGISTRY\USER` paths are accepted. HKCU and HKCR follow the account running
+   Shackles; Shackles warns when that is not the desktop user.
 4. On **Child applications**, enter an executable name such as `powershell.exe`,
    or browse or paste a full path as a convenience. The file does not need to
    exist; Shackles keeps only its final name. Matching is case-insensitive but
    otherwise exact, including the extension and regardless of folder.
 5. To launch a new root, choose its executable, optional arguments, and optional
    working directory, then select **Start WESP Blocking and launch**. The root is
-   created suspended and runs only after WESP has tagged it.
+   created suspended and runs only after WESP has tagged it. Batch scripts must be
+   started through `cmd.exe /c`. **Launch elevated (inherits Shackles'
+   administrator token)** is off by default; see
+   [Root launch token](#root-launch-token) below.
 6. To use a process that is already running, select **Start WESP Blocking with
    running processes…**, then search or refresh the shared running-process picker
    also used by Job Objects and select one or more processes. The root executable
    is optional for this path. While a session is active, use **Apply to running
    processes…** to add more.
 7. Inspect **Processes using this session** and **Session activity**. The activity
-   feed includes the process and observed target for blocked operations and
-   records selected processes plus newly created root and child processes. Use
-   **Save logs…** to export the retained feed as a UTF-8 tab-separated file.
+   feed includes the process and observed target for blocked file and registry
+   operations and records selected processes plus newly created root and child
+   processes. Child-launch rows name the child (**Blocked child** or **Child
+   process**), not the process that started it. Use **Save logs…** to export the
+   retained feed as a UTF-8 tab-separated file.
    Select **Close blocking session** when finished. Selected existing processes
    remain running; Shackles requests termination only of roots it launched.
 
@@ -222,9 +228,32 @@ Windows Insider Beta enablement route and retail code-integrity requirements.
 | Blocked folder | Denies the configured blockable reads, opens, mappings, changes, enumeration, and named-stream access on the folder and descendants. |
 | Read-only folder | Allows ordinary reads; denies creation, replacement, truncation, write-capable opens, later writes, writable mappings, deletes, renames, and other configured changes. |
 | Block UNC paths | Applies blocked-folder behavior to MUP-backed UNC paths and descendants. |
-| Blocked registry key | Denies the configured reads and mutations on the key and descendants. |
-| Read-only registry key | Allows supported queries/enumeration while denying create/open-for-write and configured mutations. |
+| Blocked registry key | Denies the configured reads and mutations on the key and descendants, and renaming any ancestor key up to the hive key. |
+| Read-only registry key | Allows supported queries/enumeration while denying create/open-for-write, configured mutations, and ancestor-key renames. |
 | Blocked child application | Denies child creation when the image's final executable name matches, regardless of path. |
+
+A user hive root or its `Software` key also covers that user's separate
+`<SID>_Classes` hive. Folder paths may use drive-letter, UNC, `\\?\`, or `\??\`
+forms; device (`\\.\`), volume GUID, and `GLOBALROOT` paths are rejected because
+rules written that way would never match.
+
+### Root launch token
+
+Shackles must be elevated to connect to WESP, but rules match the session's
+process context, not the target's token. By default an elevated Shackles
+therefore starts the root as a child of the signed-in user's desktop shell, so
+the root receives the shell's standard token while Shackles still creates it
+suspended and tags it. Shackles first confirms that the shell runs as the same
+account and is not elevated; if no such shell exists (for example, Explorer is
+not running, User Account Control is off, the built-in Administrator is signed
+in, or Shackles was elevated with another account), the launch fails with an
+explanation.
+
+Selecting **Launch elevated** instead gives the root Shackles' administrator
+token. Outside the configured rules it can then change machine-wide locations
+such as HKLM and Program Files, and it can end Shackles, which disconnects the
+WESP client and removes every rule in the session. The launch notice and
+activity row state which token the root received.
 
 ### Design and lifecycle summary
 
@@ -245,17 +274,25 @@ Block enforcement is synchronous. **Session activity** records root launches and
 selected running processes directly, and receives blocked operations and
 successful child creation through asynchronous, best-effort WESP notifications.
 With a validated notification layout, each blocked entry identifies both the
-observed target and the configured rule that matched. The retained feed can be
-saved after the session closes as a UTF-8 tab-separated log with session and
-policy context.
+observed target and the configured rule that matched. The capture status keeps
+session-wide counts of dropped, undecodable, and unmatched notifications and of
+notification buffers that stopped. The retained feed can be saved after the
+session closes as a UTF-8 tab-separated log with session and policy context;
+fields that a spreadsheet would treat as formulas are prefixed with an
+apostrophe, and an existing file is replaced only after the new log is written.
+
+Shackles loads the WESP client DLL once per process. If **Refresh support**
+selects a different copy afterward, it asks for a restart instead of mixing two
+copies.
 
 Closing first requests termination of roots launched by Shackles, then removes
 the rules, disconnects, and unregisters the client. Processes selected while
 already running are never terminated by session close. Selected processes and
 descendants may therefore continue unrestricted after rule removal. If a
 launched root remains, or live callback state cannot safely be released,
-Shackles retains the session for retry and shows **CLEANUP NEEDED**. Other close
-errors are still reported even if the session has closed.
+Shackles retains the session for retry and shows **CLEANUP NEEDED**; selected
+processes stay listed because the rules still apply to them. Other close errors
+are still reported even if the session has closed.
 
 WESP layouts may change. Shackles displays the connected client version but does
 not reject it solely by version. It checks required exports, event capabilities,

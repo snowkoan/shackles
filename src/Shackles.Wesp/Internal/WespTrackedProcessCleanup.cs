@@ -31,27 +31,32 @@ internal static class WespTrackedProcessCleanup
             Capture(process, process.WaitForExit(checked((uint)Math.Max(0, deadline - Environment.TickCount64))));
         }
 
+        // Attached processes keep running and stay tagged until WESP removes the
+        // session's rules, so they stay tracked until Release is called.
         for (var index = processes.Count - 1; index >= 0; index--)
         {
             var process = processes[index];
             var info = process.GetInfo();
-            if (process.Origin == WespProcessOrigin.Attached || (!info.IsRunning && !info.IsStateUnknown))
+            if (!info.IsRunning && !info.IsStateUnknown)
             {
                 process.Dispose();
                 processes.RemoveAt(index);
             }
-            else if (info.StateError is { } error)
+            else if (process.Origin == WespProcessOrigin.Launched && info.StateError is { } error)
             {
                 CaptureMessage(process, error);
             }
         }
 
-        if (processes.Count == 0)
+        var remainingLaunched = processes
+            .Where(process => process.Origin == WespProcessOrigin.Launched)
+            .ToArray();
+        if (remainingLaunched.Length == 0)
         {
             return null;
         }
 
-        var details = processes.Select(process => errors.TryGetValue(process, out var failures)
+        var details = remainingLaunched.Select(process => errors.TryGetValue(process, out var failures)
             ? $"PID {process.ProcessId}: {string.Join(" ", failures.Distinct())}"
             : $"PID {process.ProcessId} has not exited.");
         return new WespException(WespOperation.CloseSession,
@@ -78,5 +83,17 @@ internal static class WespTrackedProcessCleanup
 
             failures.Add(message);
         }
+    }
+
+    // Call only after the session's rules are gone; releasing earlier would hide
+    // attached processes that are still enforced.
+    internal static void Release(IList<TrackedWespProcess> processes)
+    {
+        foreach (var process in processes)
+        {
+            process.Dispose();
+        }
+
+        processes.Clear();
     }
 }

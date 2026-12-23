@@ -131,6 +131,7 @@ public sealed class WespActivityDecoderTests
             @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
             activity.TargetPath);
         Assert.AreEqual(string.Empty, activity.ConfiguredPath);
+        Assert.AreEqual(WespActivityProcessRole.NewProcess, activity.ProcessRole);
     }
 
     [TestMethod]
@@ -280,6 +281,7 @@ public sealed class WespActivityDecoderTests
         Assert.IsNull(activity.ProcessId);
         Assert.AreEqual(string.Empty, activity.ConfiguredPath);
         Assert.AreEqual("Process image unavailable", activity.TargetPath);
+        Assert.AreEqual(WespActivityProcessRole.NewProcess, activity.ProcessRole);
         Assert.AreEqual(81UL, activity.EventId);
     }
 
@@ -334,6 +336,7 @@ public sealed class WespActivityDecoderTests
             @"\REGISTRY\MACHINE\Software\Protected",
             activity.ConfiguredPath);
         Assert.AreEqual("Registry target unavailable", activity.TargetPath);
+        Assert.AreEqual(WespActivityProcessRole.Actor, activity.ProcessRole);
         Assert.AreEqual("Unknown process", activity.ProcessName);
         Assert.IsNull(activity.ProcessId);
     }

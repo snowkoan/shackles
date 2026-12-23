@@ -325,6 +325,14 @@ internal static class WespRuleCompiler
                         openWriteMaskFilter: 0,
                         eventQueue);
                 }
+
+                AddRegistryAncestorRenameBlockRules(
+                    filters,
+                    rules,
+                    ref order,
+                    memberFilter,
+                    path,
+                    eventQueue);
             }
 
             foreach (var path in policy.ReadOnlyRegistryKeys)
@@ -344,6 +352,14 @@ internal static class WespRuleCompiler
                         registryWriteMaskFilter,
                         eventQueue);
                 }
+
+                AddRegistryAncestorRenameBlockRules(
+                    filters,
+                    rules,
+                    ref order,
+                    memberFilter,
+                    path,
+                    eventQueue);
             }
 
             var entries = rules
@@ -612,6 +628,29 @@ internal static class WespRuleCompiler
         }
     }
 
+    private static void AddRegistryAncestorRenameBlockRules(
+        List<nint> filters,
+        List<nint> rules,
+        ref ulong order,
+        nint memberFilter,
+        string protectedPath,
+        WespEventQueue eventQueue)
+    {
+        foreach (var ancestorPath in GetRenamableRegistryAncestors(protectedPath))
+        {
+            var ancestorPathFilter = AddFilter(filters, CreateRegistryPathFilter(ancestorPath, pattern: false));
+            AddRule(rules, CreateRegistryRule(
+                order++,
+                EspEventType.RegistryRenameKey,
+                memberFilter,
+                ancestorPathFilter,
+                desiredAccessFilter: 0,
+                protectedPath,
+                eventQueue,
+                "Protected registry key ancestor rename blocked"));
+        }
+    }
+
     private static void AddRegistryBlockRules(
         List<nint> rules,
         ref ulong order,
@@ -733,7 +772,8 @@ internal static class WespRuleCompiler
         nint registryPathFilter,
         nint desiredAccessFilter,
         string configuredPath,
-        WespEventQueue eventQueue)
+        WespEventQueue eventQueue,
+        string? operation = null)
     {
         NativeRegistryEventConfig config = default;
         var targetSource = GetRegistryActivityTargetSource(eventType);
@@ -773,7 +813,7 @@ internal static class WespRuleCompiler
                 new WespRuleActivityDescriptor(
                     WespActivityKind.Blocked,
                     WespActivityResourceKind.Registry,
-                    DescribeRegistryOperation(eventType),
+                    operation ?? DescribeRegistryOperation(eventType),
                     configuredPath,
                     WespActivityProcessSource.CurrentProcess,
                     targetSource));
@@ -1105,6 +1145,23 @@ internal static class WespRuleCompiler
 
     internal static EspRuleAction GetSuccessfulProcessActivityAction() =>
         EspRuleAction.Notify;
+
+    // \REGISTRY\MACHINE and \REGISTRY\USER hold the mounted hives and cannot be
+    // renamed, so ancestors stop at the hive key, for example \REGISTRY\USER\<SID>.
+    internal static IEnumerable<string> GetRenamableRegistryAncestors(string path)
+    {
+        const string registryPrefix = "\\REGISTRY\\";
+        if (!path.StartsWith(registryPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Registry paths must be canonical \\REGISTRY paths.", nameof(path));
+        }
+
+        var segments = path[registryPrefix.Length..].Split('\\');
+        for (var count = segments.Length - 1; count >= 2; count--)
+        {
+            yield return registryPrefix + string.Join('\\', segments, 0, count);
+        }
+    }
 
     internal static IEnumerable<(string Value, bool Pattern)> ExpandRegistryPatterns(string path)
     {

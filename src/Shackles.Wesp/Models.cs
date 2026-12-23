@@ -10,7 +10,8 @@ public enum WespAvailability
     ProbeFailed,
     ClientLibraryInvalid,
     ClientLibraryArchitectureNotSupported,
-    ClientLibraryLoadFailed
+    ClientLibraryLoadFailed,
+    ClientLibraryRestartRequired
 }
 
 public sealed record WespSupportInfo(
@@ -31,15 +32,39 @@ public sealed record WespPolicy(
     IReadOnlyList<string> BlockedChildExecutables,
     bool BlockUncPaths = false);
 
+/// <param name="FileName">The root executable; it must match the policy's root executable.</param>
+/// <param name="Arguments">Raw argument text passed to the root unchanged.</param>
+/// <param name="WorkingDirectory">Defaults to the executable's folder.</param>
+/// <param name="LaunchElevated">
+/// When <see langword="false"/>, an elevated Shackles starts the root with the
+/// desktop user's standard token. When <see langword="true"/>, the root inherits
+/// Shackles' administrator token.
+/// </param>
 public sealed record WespLaunchOptions(
     string FileName,
     string Arguments = "",
-    string? WorkingDirectory = null);
+    string? WorkingDirectory = null,
+    bool LaunchElevated = false);
+
+public enum WespLaunchTokenMode
+{
+    /// <summary>Shackles was not elevated, so the root inherited its token directly.</summary>
+    CurrentToken,
+
+    /// <summary>The root inherited the desktop shell's standard (non-elevated) user token.</summary>
+    DesktopUserToken,
+
+    /// <summary>The root inherited Shackles' elevated administrator token by explicit request.</summary>
+    ElevatedToken
+}
 
 public sealed record WespLaunchResult(
     int ProcessId,
     long CreationTimeFileTimeUtc,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    public WespLaunchTokenMode TokenMode { get; init; }
+}
 
 public enum WespProcessOrigin
 {
@@ -87,6 +112,18 @@ public enum WespActivityKind
     ProcessAttached
 }
 
+public enum WespActivityProcessRole
+{
+    /// <summary>The process that performed or attempted the operation.</summary>
+    Actor,
+
+    /// <summary>
+    /// The child process being created. For a blocked launch this is the child
+    /// that was denied, not the process that attempted to start it.
+    /// </summary>
+    NewProcess
+}
+
 public sealed record WespActivity(
     DateTimeOffset ObservedAt,
     WespActivityKind ActivityKind,
@@ -96,4 +133,7 @@ public sealed record WespActivity(
     string TargetPath,
     string ProcessName,
     int? ProcessId,
-    ulong EventId);
+    ulong EventId)
+{
+    public WespActivityProcessRole ProcessRole { get; init; }
+}

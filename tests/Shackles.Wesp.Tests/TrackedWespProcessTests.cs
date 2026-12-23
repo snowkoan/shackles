@@ -71,14 +71,51 @@ public sealed class TrackedWespProcessTests
     }
 
     [TestMethod]
-    public void ClosingAttachedProcessNeverRequestsTermination()
+    public void ClosingAttachedProcessNeverRequestsTerminationAndKeepsTrackingUntilRelease()
     {
-        var native = new FakeProcessHandle { WaitResult = new(uint.MaxValue, 6) };
+        var native = new FakeProcessHandle();
         using var tracked = Track(native, WespProcessOrigin.Attached);
         IList<TrackedWespProcess> processes = new List<TrackedWespProcess> { tracked };
 
         Assert.IsNull(WespTrackedProcessCleanup.Close(processes, waitMilliseconds: 0));
         Assert.AreEqual(0, native.TerminationRequests);
+        Assert.IsFalse(native.Disposed);
+        Assert.HasCount(1, processes);
+
+        WespTrackedProcessCleanup.Release(processes);
+
+        Assert.IsTrue(native.Disposed);
+        Assert.IsEmpty(processes);
+    }
+
+    [TestMethod]
+    public void FailedLaunchedCleanupKeepsAttachedProcessesTracked()
+    {
+        var launchedNative = new FakeProcessHandle { TerminationError = 5 };
+        var attachedNative = new FakeProcessHandle();
+        using var launched = Track(launchedNative);
+        using var attached = new TrackedWespProcess(attachedNative, 77, 456, WespProcessOrigin.Attached);
+        IList<TrackedWespProcess> processes = new List<TrackedWespProcess> { launched, attached };
+
+        var failure = WespTrackedProcessCleanup.Close(processes, waitMilliseconds: 0);
+
+        Assert.IsNotNull(failure);
+        StringAssert.Contains(failure.Message, "PID 42");
+        Assert.DoesNotContain("PID 77", failure.Message);
+        CollectionAssert.AreEquivalent(new[] { launched, attached }, processes.ToArray());
+        Assert.IsFalse(attachedNative.Disposed);
+        Assert.AreEqual(0, attachedNative.TerminationRequests);
+    }
+
+    [TestMethod]
+    public void ClosingReleasesAttachedProcessThatAlreadyExited()
+    {
+        var native = new FakeProcessHandle { WaitResult = new(0) };
+        using var tracked = Track(native, WespProcessOrigin.Attached);
+        IList<TrackedWespProcess> processes = new List<TrackedWespProcess> { tracked };
+
+        Assert.IsNull(WespTrackedProcessCleanup.Close(processes, waitMilliseconds: 0));
+
         Assert.IsTrue(native.Disposed);
         Assert.IsEmpty(processes);
     }

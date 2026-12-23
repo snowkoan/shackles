@@ -57,8 +57,16 @@ internal static class WespActivityDecoder
             targetPath,
             identity.ProcessName,
             identity.ProcessId,
-            notification.EventId);
+            notification.EventId)
+        {
+            ProcessRole = GetProcessRole(descriptor)
+        };
     }
+
+    internal static WespActivityProcessRole GetProcessRole(WespRuleActivityDescriptor descriptor) =>
+        descriptor.ProcessSource == WespActivityProcessSource.NewProcess
+            ? WespActivityProcessRole.NewProcess
+            : WespActivityProcessRole.Actor;
 
     internal static WespActivity DecodeWithoutProcessDetails(
         in NativeEventNotificationDataV1Header notification,
@@ -74,7 +82,10 @@ internal static class WespActivityDecoder
             GetUnavailableTarget(descriptor.ResourceKind),
             "Unknown process",
             ProcessId: null,
-            notification.EventId);
+            notification.EventId)
+        {
+            ProcessRole = GetProcessRole(descriptor)
+        };
     }
 
     internal static WespProcessIdentity DecodeProcessIdentity(
