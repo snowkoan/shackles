@@ -505,6 +505,177 @@ public sealed class JobObjectIntegrationTests
     }
 
     [TestMethod]
+    public void ApplyRelaxesHardTimeLimitBeforeSwitchingBackToTermination()
+    {
+        using var job = JobObject.Create();
+        job.SetEndOfJobAction(JobEndOfJobAction.PostNotification);
+        job.SetExtendedLimits(new JobExtendedLimits
+        {
+            PerJobUserTimeLimit = TimeSpan.FromHours(1),
+            KillOnJobClose = true
+        });
+        var launched = job.LaunchProcess(new ProcessLaunchOptions(GetWorkerExecutable())
+        {
+            CreateNoWindow = true
+        });
+
+        try
+        {
+            var requested = job.GetRestrictions();
+            requested = requested with
+            {
+                EndOfJobAction = JobEndOfJobAction.TerminateProcesses,
+                ExtendedLimits = requested.ExtendedLimits with { PerJobUserTimeLimit = null }
+            };
+
+            job.ApplyRestrictions(requested);
+
+            Assert.AreEqual(JobEndOfJobAction.TerminateProcesses, job.GetEndOfJobAction());
+            Assert.IsNull(job.GetExtendedLimits().PerJobUserTimeLimit);
+            AssertProcessIsAlive(launched.ProcessId);
+        }
+        finally
+        {
+            TryKill(launched.ProcessId);
+        }
+    }
+
+    [TestMethod]
+    public void ApplyKeepsAnAffinityEditInsteadOfRestoringTheGroupSnapshot()
+    {
+        const ulong twoProcessors = 0b11;
+        const ulong oneProcessor = 0b1;
+        if (!HasProcessorsInGroupZero(twoProcessors))
+        {
+            Assert.Inconclusive("Requires logical processors 0 and 1 in processor group 0.");
+        }
+
+        using var job = JobObject.Create();
+        job.SetExtendedLimits(new JobExtendedLimits { ProcessorAffinityMask = twoProcessors });
+        var requested = job.GetRestrictions();
+        Assert.IsNotEmpty(requested.ProcessorGroups, "The affinity mask should be visible through class 14.");
+
+        job.ApplyRestrictions(requested with
+        {
+            ExtendedLimits = requested.ExtendedLimits with { ProcessorAffinityMask = oneProcessor }
+        });
+
+        Assert.AreEqual(oneProcessor, job.GetExtendedLimits().ProcessorAffinityMask);
+        Assert.AreEqual(oneProcessor, job.GetProcessorGroups().Single(group => group.Group == 0).AffinityMask);
+    }
+
+    [TestMethod]
+    public void ApplyWritesAProcessorGroupEditWhenAffinityIsUnchanged()
+    {
+        const ulong twoProcessors = 0b11;
+        const ulong oneProcessor = 0b1;
+        if (!HasProcessorsInGroupZero(twoProcessors))
+        {
+            Assert.Inconclusive("Requires logical processors 0 and 1 in processor group 0.");
+        }
+
+        using var job = JobObject.Create();
+        job.SetExtendedLimits(new JobExtendedLimits { ProcessorAffinityMask = twoProcessors });
+        var requested = job.GetRestrictions();
+
+        job.ApplyRestrictions(requested with
+        {
+            ProcessorGroups = [new ProcessorGroupAffinity(0, oneProcessor)]
+        });
+
+        Assert.AreEqual(oneProcessor, job.GetProcessorGroups().Single(group => group.Group == 0).AffinityMask);
+    }
+
+    [TestMethod]
+    public void ApplyRejectsConflictingAffinityAndGroupEditsBeforeWriting()
+    {
+        const ulong twoProcessors = 0b11;
+        const ulong oneProcessor = 0b1;
+        if (!HasProcessorsInGroupZero(twoProcessors))
+        {
+            Assert.Inconclusive("Requires logical processors 0 and 1 in processor group 0.");
+        }
+
+        using var job = JobObject.Create();
+        job.SetExtendedLimits(new JobExtendedLimits { ProcessorAffinityMask = oneProcessor });
+        var requested = job.GetRestrictions();
+
+        Assert.ThrowsExactly<ArgumentException>(() => job.ApplyRestrictions(requested with
+        {
+            ExtendedLimits = requested.ExtendedLimits with { ProcessorAffinityMask = twoProcessors, KillOnJobClose = true },
+            ProcessorGroups = [new ProcessorGroupAffinity(0, twoProcessors)]
+        }));
+
+        var after = job.GetExtendedLimits();
+        Assert.AreEqual(oneProcessor, after.ProcessorAffinityMask);
+        Assert.IsFalse(after.KillOnJobClose);
+    }
+
+    [TestMethod]
+    public void NotificationDeliveryRequiresQueryAccess()
+    {
+        var name = $"Local\\Shackles.Tests.NoQuery.{Guid.NewGuid():N}";
+        using var created = JobObject.Create(name);
+        using var opened = JobObject.Open(name, JobAccessRights.AssignProcess | JobAccessRights.SetAttributes);
+
+        Assert.ThrowsExactly<UnsupportedJobFeatureException>(opened.EnableNotificationDelivery);
+
+        Assert.AreEqual(JobNotificationDeliveryMode.SampledQueryOnly, opened.NotificationDeliveryMode);
+        Assert.AreEqual(JobNotificationDeliveryMode.OwnedCompletionPort, created.NotificationDeliveryMode);
+    }
+
+    [TestMethod]
+    public void StaleNotificationLoopExitDoesNotStopTheActiveLoop()
+    {
+        using var job = JobObject.Create();
+        Assert.AreEqual(JobNotificationDeliveryMode.OwnedCompletionPort, job.NotificationDeliveryMode);
+        var stalePort = new SafeCompletionPortHandle(
+            NativeMethods.CreateIoCompletionPort(new nint(-1), existingCompletionPort: 0, completionKey: 0, numberOfConcurrentThreads: 1));
+        Assert.IsFalse(stalePort.IsInvalid);
+        stalePort.Dispose();
+        var staleState = new JobObject.NotificationLoopState();
+
+        job.RunNotificationLoop(stalePort, staleState);
+
+        Assert.IsTrue(staleState.Exited);
+        Assert.AreEqual(JobNotificationDeliveryMode.OwnedCompletionPort, job.NotificationDeliveryMode);
+    }
+
+    [TestMethod]
+    public void LaunchPassesArgumentTextToTheChildUnchanged()
+    {
+        using var job = JobObject.Create();
+        job.SetExtendedLimits(new JobExtendedLimits { KillOnJobClose = true });
+        var executable = GetWorkerExecutable();
+        var output = Path.Combine(Path.GetTempPath(), $"shackles-command-line-{Guid.NewGuid():N}.txt");
+        var argumentText = $"--write-command-line \"{output}\"  two\\\\spaces \"a \\\"quoted\\\" b\" C:\\trailing\\";
+
+        try
+        {
+            var launched = job.LaunchProcess(new ProcessLaunchOptions(executable)
+            {
+                ArgumentText = argumentText,
+                CreateNoWindow = true
+            });
+            try
+            {
+                using var process = Process.GetProcessById(launched.ProcessId);
+                Assert.IsTrue(process.WaitForExit(15_000), "The test worker did not exit.");
+            }
+            catch (ArgumentException)
+            {
+                // The worker already exited.
+            }
+
+            Assert.AreEqual($"\"{Path.GetFullPath(executable)}\" {argumentText}", File.ReadAllText(output));
+        }
+        finally
+        {
+            File.Delete(output);
+        }
+    }
+
+    [TestMethod]
     public async Task DisposeWaitsForInFlightHandlerAndDropsPendingCallbacks()
     {
         var job = JobObject.Create();
@@ -563,6 +734,13 @@ public sealed class JobObjectIntegrationTests
             }
         };
         return received.Task;
+    }
+
+    private static bool HasProcessorsInGroupZero(ulong mask)
+    {
+        using var current = Process.GetCurrentProcess();
+        return NativeMethods.GetActiveProcessorGroupCount() == 1 &&
+            ((ulong)current.ProcessorAffinity & mask) == mask;
     }
 
     private static string GetWorkerExecutable()

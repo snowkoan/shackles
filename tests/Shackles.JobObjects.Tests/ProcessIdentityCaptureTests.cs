@@ -32,6 +32,23 @@ public sealed class ProcessIdentityCaptureTests
 
     [TestMethod]
     [TestCategory("WindowsIntegration")]
+    public void TryCaptureReadsTheImagePathFromTheIdentifiedProcess()
+    {
+        var result = JobObject.TryCaptureProcessIdentity(Environment.ProcessId);
+
+        Assert.IsTrue(result.Succeeded, result.Error?.Message);
+        Assert.AreEqual(Environment.ProcessPath, result.ImagePath, ignoreCase: true);
+    }
+
+    [TestMethod]
+    [TestCategory("WindowsIntegration")]
+    public void FailedCaptureHasNoImagePath()
+    {
+        Assert.IsNull(JobObject.TryCaptureProcessIdentity(0).ImagePath);
+    }
+
+    [TestMethod]
+    [TestCategory("WindowsIntegration")]
     public void TryCaptureIdlePidReturnsActualOpenProcessFailure()
     {
         var result = JobObject.TryCaptureProcessIdentity(0);

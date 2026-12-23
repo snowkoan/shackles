@@ -1,5 +1,6 @@
 using System.Globalization;
 using Shackles.App.Models;
+using Shackles.App.Services;
 using Shackles.App.ViewModels;
 
 namespace Shackles.App.Tests;
@@ -42,7 +43,7 @@ public sealed class RestrictionEditorCleanupTests
 
         editor.CpuRatePercent = "25";
         Assert.IsTrue(editor.TryBuild(out var hardCap), editor.ValidationMessage);
-        Assert.AreEqual(25d, hardCap.Cpu.RatePercent);
+        Assert.AreEqual<decimal?>(25m, hardCap.Cpu.RatePercent);
         editor.CpuMode = CpuControlMode.Weight;
         Assert.AreEqual("7", editor.CpuWeight);
     }
@@ -255,6 +256,145 @@ public sealed class RestrictionEditorCleanupTests
         Assert.IsTrue(editor.TryBuild(out var profile), editor.ValidationMessage);
         Assert.AreEqual(TimeSpan.FromTicks(1), profile.HardLimits.PerProcessUserTimeLimit);
         Assert.AreEqual(1UL, profile.HardLimits.ProcessMemoryLimitBytes);
+    }
+
+    [TestMethod]
+    public void CpuPercentagesKeepUpToTwoDecimalPlaces()
+    {
+        using var culture = new CultureScope("en-CA");
+        var editor = CreateEditor();
+        editor.CpuMode = CpuControlMode.HardCap;
+        editor.CpuRatePercent = "12.34";
+        Assert.IsTrue(editor.TryBuild(out var hardCap), editor.ValidationMessage);
+        Assert.AreEqual<decimal?>(12.34m, hardCap.Cpu.RatePercent);
+
+        editor.CpuRatePercent = "0.01";
+        Assert.IsTrue(editor.TryBuild(out var minimum), editor.ValidationMessage);
+        Assert.AreEqual<decimal?>(0.01m, minimum.Cpu.RatePercent);
+
+        editor.CpuRatePercent = "12.345";
+        Assert.IsFalse(editor.TryBuild(out _));
+        StringAssert.Contains(editor.ValidationMessage, "at most two decimal places");
+        Assert.AreEqual(nameof(editor.CpuRatePercent), editor.ValidationPropertyName);
+
+        editor.CpuMode = CpuControlMode.MinimumMaximum;
+        editor.CpuMinimumPercent = "0.5";
+        editor.CpuMaximumPercent = "99.99";
+        Assert.IsTrue(editor.TryBuild(out var range), editor.ValidationMessage);
+        Assert.AreEqual<decimal?>(0.5m, range.Cpu.MinimumPercent);
+        Assert.AreEqual<decimal?>(99.99m, range.Cpu.MaximumPercent);
+    }
+
+    [TestMethod]
+    public void CpuPercentConversionRoundTripsEveryNativeRate()
+    {
+        for (var rate = 1u; rate <= 10_000u; rate++)
+        {
+            Assert.AreEqual(rate, JobControlService.PercentToRate(JobControlService.RateToPercent(rate)));
+        }
+
+        Assert.AreEqual(1_234u, JobControlService.PercentToRate(12.34m));
+        Assert.AreEqual(12.34m, JobControlService.RateToPercent(1_234));
+
+        using var culture = new CultureScope("en-CA");
+        var editor = CreateEditor();
+        editor.Load(RestrictionProfile.Empty with
+        {
+            Cpu = new CpuControlSettings(CpuControlMode.HardCap, JobControlService.RateToPercent(2_500))
+        });
+        Assert.AreEqual("25", editor.CpuRatePercent);
+    }
+
+    [TestMethod]
+    public void DisablingAffinityClearsSubsetAffinity()
+    {
+        var editor = CreateEditor();
+        editor.AffinityEnabled = true;
+        editor.AffinityMask = "0x1";
+        editor.SubsetAffinityAllowed = true;
+
+        editor.AffinityEnabled = false;
+
+        Assert.IsFalse(editor.SubsetAffinityAllowed);
+        editor.KillOnJobClose = true;
+        Assert.IsTrue(editor.TryBuild(out var profile), editor.ValidationMessage);
+        Assert.IsNull(profile.HardLimits.AffinityMask);
+        Assert.IsFalse(profile.HardLimits.SubsetAffinityAllowed);
+    }
+
+    [TestMethod]
+    public void PriorityChoicesAreOrderedFromLowestToHighest()
+    {
+        var editor = CreateEditor();
+
+        Assert.AreEqual(
+            "Idle | Below normal | Normal | Above normal | High | Realtime",
+            string.Join(" | ", editor.PriorityChoices.Select(choice => choice.Label)));
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                ProcessPriorityChoice.Idle, ProcessPriorityChoice.BelowNormal, ProcessPriorityChoice.Normal,
+                ProcessPriorityChoice.AboveNormal, ProcessPriorityChoice.High, ProcessPriorityChoice.Realtime
+            },
+            editor.PriorityChoices.Select(choice => choice.Value).ToArray());
+    }
+
+    [TestMethod]
+    public void LowMemoryNotificationMustBeBelowJobMemoryNotification()
+    {
+        using var culture = new CultureScope("en-CA");
+        var editor = CreateEditor();
+        editor.NotifyJobMemoryEnabled = true;
+        editor.NotifyJobMemoryMb = "128";
+        editor.NotifyLowMemoryEnabled = true;
+        editor.NotifyLowMemoryMb = "128";
+
+        Assert.IsFalse(editor.TryBuild(out _));
+        StringAssert.Contains(editor.ValidationMessage, "lower than the job-memory notification threshold");
+        Assert.AreEqual(nameof(editor.NotifyLowMemoryMb), editor.ValidationPropertyName);
+
+        editor.NotifyLowMemoryMb = "64";
+        Assert.IsTrue(editor.TryBuild(out var profile), editor.ValidationMessage);
+        Assert.AreEqual(64UL * 1_048_576, profile.Notifications.JobLowMemoryBytes);
+    }
+
+    [TestMethod]
+    public void ProcessorGroupsMustExistOnThisSystem()
+    {
+        var editor = new RestrictionEditorViewModel(canPostEndOfJobNotification: false, activeProcessorGroupCount: 1);
+        editor.Load(RestrictionProfile.Empty);
+        editor.ProcessorGroups = "1:0x1";
+
+        Assert.IsFalse(editor.TryBuild(out _));
+        StringAssert.Contains(editor.ValidationMessage, "Processor group 1 does not exist; this system has only group 0");
+        Assert.AreEqual(nameof(editor.ProcessorGroups), editor.ValidationPropertyName);
+
+        editor.ProcessorGroups = "0:0x1";
+        Assert.IsTrue(editor.TryBuild(out var profile), editor.ValidationMessage);
+        Assert.AreEqual(1, profile.ProcessorGroups.Count);
+    }
+
+    [TestMethod]
+    public void UnknownProcessorGroupCountLeavesGroupValidationToWindows()
+    {
+        var editor = CreateEditor();
+        editor.ProcessorGroups = "3:0x1";
+
+        Assert.IsTrue(editor.TryBuild(out var profile), editor.ValidationMessage);
+        Assert.AreEqual((ushort)3, profile.ProcessorGroups.Single().Group);
+    }
+
+    [TestMethod]
+    public void EndActionChoicesFollowNotificationOwnershipChanges()
+    {
+        var editor = CreateEditor();
+        Assert.AreEqual(1, editor.EndActionChoices.Count);
+
+        editor.SetCanPostEndOfJobNotification(true);
+        Assert.IsTrue(editor.EndActionChoices.Any(choice => choice.Value == JobEndAction.PostNotification));
+
+        editor.SetCanPostEndOfJobNotification(false);
+        Assert.AreEqual(1, editor.EndActionChoices.Count);
     }
 
     private static RestrictionEditorViewModel CreateEditor()

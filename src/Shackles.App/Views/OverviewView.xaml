@@ -82,7 +82,7 @@
                             <GridView>
                                 <GridViewColumn Width="170" Header="Kind" DisplayMemberBinding="{Binding Kind}" />
                                 <GridViewColumn Width="360" Header="Details" DisplayMemberBinding="{Binding Detail}" />
-                                <GridViewColumn Width="160" Header="Observed" DisplayMemberBinding="{Binding ObservedAt}" />
+                                <GridViewColumn Width="160" Header="Sampled" DisplayMemberBinding="{Binding SampledAtDisplay}" />
                             </GridView>
                         </ListView.View>
                     </ListView>

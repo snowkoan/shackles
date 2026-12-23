@@ -63,11 +63,17 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     {
         ThrowIfDisposed();
         using var operation = TrackOperation();
+        var requestedName = string.IsNullOrWhiteSpace(name) ? null : name;
+        if (requestedName is not null && SelectOpenJob(requestedName) is { } existing)
+        {
+            return existing;
+        }
+
         IJobSession? session = null;
         JobViewModel? job = null;
         try
         {
-            session = await Task.Run(() => _service.CreateJob(string.IsNullOrWhiteSpace(name) ? null : name.Trim())).ConfigureAwait(true);
+            session = await Task.Run(() => _service.CreateJob(requestedName)).ConfigureAwait(true);
             ThrowIfDisposed();
             var createdNew = session.CreatedNew;
             job = new JobViewModel(session, Capabilities, ++_privateJobNumber);
@@ -93,12 +99,8 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         ThrowIfDisposed();
         using var operation = TrackOperation();
         LastOpenJobErrorMessage = null;
-        var normalized = name.Trim();
-        var existing = Jobs.FirstOrDefault(job => string.Equals(job.DisplayName, normalized, StringComparison.Ordinal));
-        if (existing is not null)
+        if (SelectOpenJob(name) is { } existing)
         {
-            SelectedJob = existing;
-            SetStatus($"{existing.DisplayName} is already open in this session.", false);
             return existing;
         }
 
@@ -106,7 +108,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         JobViewModel? job = null;
         try
         {
-            session = await Task.Run(() => _service.OpenJob(normalized)).ConfigureAwait(true);
+            session = await Task.Run(() => _service.OpenJob(name)).ConfigureAwait(true);
             ThrowIfDisposed();
             job = new JobViewModel(session, Capabilities, ++_privateJobNumber);
             session = null;
@@ -118,11 +120,30 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             CleanupFailedInitialization(job, session);
-            LastOpenJobErrorMessage = JobOpenErrorFormatter.Format(normalized, ex);
+            LastOpenJobErrorMessage = JobOpenErrorFormatter.Format(name, ex);
             SetStatus(LastOpenJobErrorMessage, true);
             return null;
         }
     }
+
+    private JobViewModel? SelectOpenJob(string name)
+    {
+        var key = ToSessionNamespaceName(name);
+        var existing = Jobs.FirstOrDefault(job =>
+            job.Name is { } openName && string.Equals(ToSessionNamespaceName(openName), key, StringComparison.Ordinal));
+        if (existing is not null)
+        {
+            SelectedJob = existing;
+            SetStatus($"{existing.DisplayName} is already open in this session.", false);
+        }
+
+        return existing;
+    }
+
+    // Unqualified names resolve in the session namespace, so Local\X and X name the same job.
+    // Kernel object names are case-sensitive and keep surrounding spaces.
+    internal static string ToSessionNamespaceName(string name) =>
+        name.StartsWith(@"Local\", StringComparison.Ordinal) ? name[@"Local\".Length..] : name;
 
     public async Task<IReadOnlyList<AssignmentOutcome>> AssignProcessesAsync(JobViewModel target, IReadOnlyCollection<ProcessIdentity> processes)
     {
@@ -225,6 +246,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     {
         var currentId = Environment.ProcessId;
         var result = new List<ProcessEntry>();
+        var snapshotStarted = DateTime.UtcNow.ToFileTimeUtc();
         foreach (var process in Process.GetProcesses())
         {
             using (process)
@@ -232,20 +254,14 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
                 try
                 {
                     var id = process.Id;
-                    var identityCapture = _service.CaptureProcessIdentity(id);
-                    var name = SafeRead(() => process.ProcessName, $"PID {id}");
-                    var path = SafeRead<string?>(() => process.MainModule?.FileName, null);
-                    var session = SafeRead<int?>(() => process.SessionId, null);
-                    var workingSet = SafeRead(() => process.WorkingSet64, -1L);
-                    result.Add(new ProcessEntry(
+                    result.Add(CreateProcessEntry(
                         id,
-                        name,
-                        path,
-                        session,
-                        workingSet,
-                        identityCapture.CreationTimeUtcFileTime,
-                        identityCapture.Failure,
-                        id == currentId));
+                        SafeRead(() => process.ProcessName, $"PID {id}"),
+                        SafeRead<int?>(() => process.SessionId, null),
+                        SafeRead(() => process.WorkingSet64, -1L),
+                        _service.CaptureProcessIdentity(id),
+                        id == currentId,
+                        snapshotStarted));
                 }
                 catch (InvalidOperationException)
                 {
@@ -259,6 +275,47 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The name, session, and working set come from the process snapshot, while the identity and image
+    /// path are read later through one process handle. A process created after the snapshot started
+    /// cannot be the one the snapshot described, so that row is shown but never offered for assignment.
+    /// </summary>
+    internal static ProcessEntry CreateProcessEntry(
+        int processId,
+        string snapshotName,
+        int? sessionId,
+        long workingSetBytes,
+        ProcessIdentityCaptureResult identity,
+        bool isCurrentProcess,
+        long snapshotStartedFileTimeUtc)
+    {
+        if (identity.CreationTimeUtcFileTime >= snapshotStartedFileTimeUtc)
+        {
+            return new ProcessEntry(
+                processId,
+                snapshotName,
+                null,
+                sessionId,
+                workingSetBytes,
+                null,
+                new ProcessIdentityQueryFailure(
+                    "ReadProcessIdentity",
+                    0,
+                    $"PID {processId} now belongs to a process that started after the process list was read, so the listed details may describe an earlier process. Refresh to see the current process."),
+                isCurrentProcess);
+        }
+
+        return new ProcessEntry(
+            processId,
+            snapshotName,
+            identity.ImagePath,
+            sessionId,
+            workingSetBytes,
+            identity.CreationTimeUtcFileTime,
+            identity.Failure,
+            isCurrentProcess);
     }
 
     private static T SafeRead<T>(Func<T> read, T fallback)

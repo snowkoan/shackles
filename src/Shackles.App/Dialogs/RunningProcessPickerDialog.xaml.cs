@@ -148,29 +148,32 @@ public sealed partial class RunningProcessPickerDialog : Window
             return false;
         }
 
-        return !_options.ExcludeOtherShacklesInstances || !IsShacklesProcess(process);
+        return !_options.ExcludeOtherShacklesInstances ||
+               !IsOtherShacklesInstance(process, Environment.ProcessPath);
     }
 
-    private static bool IsShacklesProcess(ProcessEntry process)
+    /// <summary>
+    /// Matches by full image path only; an unrelated program can share the name. Under a shared host
+    /// such as dotnet.exe the path identifies the host rather than Shackles, so no other process is
+    /// treated as an instance and only the current process stays excluded.
+    /// </summary>
+    internal static bool IsOtherShacklesInstance(ProcessEntry process, string? currentImagePath)
     {
-        var currentImagePath = Environment.ProcessPath;
         var normalizedCurrentPath = TryNormalizePath(currentImagePath);
-        var normalizedCandidatePath = TryNormalizePath(process.ImagePath);
-        if (normalizedCurrentPath is not null &&
-            normalizedCandidatePath is not null &&
+        if (normalizedCurrentPath is null ||
             string.Equals(
-                normalizedCandidatePath,
-                normalizedCurrentPath,
+                Path.GetFileNameWithoutExtension(normalizedCurrentPath),
+                "dotnet",
                 StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            return false;
         }
 
-        var currentProcessName = Path.GetFileNameWithoutExtension(currentImagePath);
-        return !string.IsNullOrWhiteSpace(currentProcessName) &&
+        var normalizedCandidatePath = TryNormalizePath(process.ImagePath);
+        return normalizedCandidatePath is not null &&
                string.Equals(
-                   process.Name,
-                   currentProcessName,
+                   normalizedCandidatePath,
+                   normalizedCurrentPath,
                    StringComparison.OrdinalIgnoreCase);
     }
 

@@ -57,10 +57,10 @@ internal enum CpuControlMode
 
 internal sealed record CpuControlSettings(
     CpuControlMode Mode = CpuControlMode.Disabled,
-    double? RatePercent = null,
+    decimal? RatePercent = null,
     uint? Weight = null,
-    double? MinimumPercent = null,
-    double? MaximumPercent = null,
+    decimal? MinimumPercent = null,
+    decimal? MaximumPercent = null,
     bool Notify = false,
     bool UsesUnsupportedPerProcessorCaps = false);
 

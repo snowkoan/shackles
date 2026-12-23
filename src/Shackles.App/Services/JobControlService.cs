@@ -18,7 +18,7 @@ internal sealed class JobControlService : IJobControlService
         var result = Core.JobObject.TryCaptureProcessIdentity(processId);
         if (result.Identity is { } identity)
         {
-            return new ProcessIdentityCaptureResult(identity.CreationTimeFileTimeUtc, null);
+            return new ProcessIdentityCaptureResult(identity.CreationTimeFileTimeUtc, null, result.ImagePath);
         }
 
         var error = result.Error ?? new Core.JobOperationError(
@@ -49,7 +49,8 @@ internal sealed class JobControlService : IJobControlService
         MapCapability(value.UiRestrictions),
         MapCapability(value.NotificationLimits),
         MapCapability(value.ProcessorGroups),
-        MapCapability(value.EndOfJobAction));
+        MapCapability(value.EndOfJobAction),
+        value.ActiveProcessorGroupCount);
 
     private static CapabilityInfo MapCapability(Core.JobFeatureCapability value) => new(
         value.Support switch
@@ -124,7 +125,7 @@ internal sealed class JobControlService : IJobControlService
             ArgumentNullException.ThrowIfNull(request);
             var launched = _job.LaunchProcess(new Core.ProcessLaunchOptions(request.FileName)
             {
-                Arguments = request.Arguments,
+                ArgumentText = request.Arguments,
                 WorkingDirectory = request.WorkingDirectory
             });
             return new LaunchOutcome(launched.ProcessId, ReadProcessName(launched.ProcessId));
@@ -359,10 +360,10 @@ internal sealed class JobControlService : IJobControlService
             Core.JobCpuRateMode.MinimumMaximum => CpuControlMode.MinimumMaximum,
             _ => CpuControlMode.Disabled
         },
-        value.Rate.HasValue ? value.Rate.Value / 100d : null,
+        value.Rate.HasValue ? RateToPercent(value.Rate.Value) : null,
         value.Weight,
-        value.MinimumRate.HasValue ? value.MinimumRate.Value / 100d : null,
-        value.MaximumRate.HasValue ? value.MaximumRate.Value / 100d : null,
+        value.MinimumRate.HasValue ? RateToPercent(value.MinimumRate.Value) : null,
+        value.MaximumRate.HasValue ? RateToPercent(value.MaximumRate.Value) : null,
         value.Notify,
         value.UsesUnsupportedPerProcessorCaps);
 
@@ -417,8 +418,11 @@ internal sealed class JobControlService : IJobControlService
         }
     }
 
-    private static uint PercentToRate(double percent) =>
-        checked((uint)Math.Round(percent * 100d, MidpointRounding.AwayFromZero));
+    // Windows stores CPU rates in hundredths of a percent; the editor rejects finer input.
+    internal static uint PercentToRate(decimal percent) =>
+        checked((uint)decimal.Round(percent * 100m, 0, MidpointRounding.AwayFromZero));
+
+    internal static decimal RateToPercent(uint rate) => rate / 100m;
 
     private static string DescribeAssignmentResult(Core.ProcessAssignmentResult result)
     {
