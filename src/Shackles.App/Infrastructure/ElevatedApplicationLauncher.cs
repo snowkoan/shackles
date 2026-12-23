@@ -30,10 +30,14 @@ internal static class ElevatedApplicationLauncher
                 "Windows could not determine the Shackles application path.");
         }
 
+        // The caller's current directory can be a mapped or SUBST drive that does not
+        // exist in the elevated logon session.
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
-            WorkingDirectory = Environment.CurrentDirectory,
+            WorkingDirectory = string.IsNullOrWhiteSpace(applicationDirectory)
+                ? Path.GetDirectoryName(executablePath) ?? string.Empty
+                : applicationDirectory,
             UseShellExecute = true,
             Verb = "runas"
         };

@@ -5,8 +5,8 @@ namespace Shackles.Wfp;
 
 public static class WfpSupport
 {
-    public static bool IsCurrentProcessHighIntegrity() =>
-        WfpProcessElevation.IsCurrentProcessHighIntegrity();
+    public static bool IsCurrentProcessElevated() =>
+        WfpProcessElevation.IsCurrentProcessElevated();
 
     public static WfpSupportInfo Probe()
     {
@@ -14,14 +14,14 @@ public static class WfpSupport
         {
             return new WfpSupportInfo(
                 IsAvailable: false,
-                IsHighIntegrity: false,
+                IsElevated: false,
                 "Windows Filtering Platform is available only on Windows.");
         }
 
         bool elevated;
         try
         {
-            elevated = WfpProcessElevation.IsCurrentProcessHighIntegrity();
+            elevated = WfpProcessElevation.IsCurrentProcessElevated();
         }
         catch (WfpException exception)
         {

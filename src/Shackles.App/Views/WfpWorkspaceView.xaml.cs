@@ -14,12 +14,15 @@ namespace Shackles.App.Views;
 public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 {
     private const int ErrorCancelled = 1223;
+    private const string ClosedSessionNotice =
+        "All Shackles WFP filters were deleted and the dynamic session was closed.";
     private readonly ObservableCollection<WfpRuleRow> _ruleRows = [];
     private readonly ObservableCollection<InterfaceChoice> _interfaceChoices = [];
-    private readonly bool _hasRequiredIntegrity;
-    private readonly string? _integrityCheckFailure;
+    private readonly bool _isElevated;
+    private readonly string? _elevationCheckFailure;
     private WfpSupportInfo? _support;
     private WfpSession? _session;
+    private bool _closeRetryRequired;
     private bool _isBusy;
     private bool _prepared;
     private bool _disposed;
@@ -30,12 +33,12 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
         try
         {
-            _hasRequiredIntegrity = WfpSupport.IsCurrentProcessHighIntegrity();
+            _isElevated = WfpSupport.IsCurrentProcessElevated();
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            _hasRequiredIntegrity = false;
-            _integrityCheckFailure = exception.Message;
+            _isElevated = false;
+            _elevationCheckFailure = exception.Message;
         }
 
         ActiveRuleList.ItemsSource = _ruleRows;
@@ -43,7 +46,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
         InterfaceComboBox.ItemsSource = _interfaceChoices;
         InterfaceComboBox.SelectedIndex = 0;
         SetCurrentUserScopeText();
-        ConfigureIntegrityGate();
+        ConfigureElevationGate();
         UpdateActionState();
     }
 
@@ -55,7 +58,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
     public void PrepareForDisplay()
     {
-        if (_disposed || !_hasRequiredIntegrity || _prepared)
+        if (_disposed || !_isElevated || _prepared)
         {
             _prepared = true;
             return;
@@ -70,7 +73,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
     private async Task RefreshSupportAsync()
     {
-        if (_disposed || _isBusy || !_hasRequiredIntegrity)
+        if (_disposed || _isBusy || !_isElevated)
         {
             return;
         }
@@ -159,30 +162,30 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
               _interfaceChoices[0];
     }
 
-    private void ConfigureIntegrityGate()
+    private void ConfigureElevationGate()
     {
-        InteractiveWorkspace.Visibility = _hasRequiredIntegrity
+        InteractiveWorkspace.Visibility = _isElevated
             ? Visibility.Visible
             : Visibility.Collapsed;
-        ElevationGate.Visibility = _hasRequiredIntegrity
+        ElevationGate.Visibility = _isElevated
             ? Visibility.Collapsed
             : Visibility.Visible;
-        if (_hasRequiredIntegrity)
+        if (_isElevated)
         {
             return;
         }
 
         RefreshSupportButton.Visibility = Visibility.Collapsed;
-        SupportStateText.Text = _integrityCheckFailure is null
+        SupportStateText.Text = _elevationCheckFailure is null
             ? "Administrator access required"
             : "Administrator access could not be verified";
-        SupportDetailText.Text = _integrityCheckFailure is null
+        SupportDetailText.Text = _elevationCheckFailure is null
             ? "Open an elevated Shackles window before configuring WFP Blocking."
             : "The WFP workspace is locked because Shackles could not verify elevation.";
-        if (_integrityCheckFailure is not null)
+        if (_elevationCheckFailure is not null)
         {
             ElevationLaunchStatusText.Text =
-                $"Elevation check failed: {_integrityCheckFailure}";
+                $"Elevation check failed: {_elevationCheckFailure}";
             ElevationLaunchStatusText.Visibility = Visibility.Visible;
         }
     }
@@ -204,7 +207,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
     private void OpenElevatedWfp_Click(object sender, RoutedEventArgs e)
     {
-        if (_hasRequiredIntegrity)
+        if (_isElevated)
         {
             return;
         }
@@ -260,7 +263,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
     private async void AddRule_Click(object sender, RoutedEventArgs e)
     {
-        if (_disposed || _isBusy)
+        if (_disposed || _isBusy || _closeRetryRequired)
         {
             return;
         }
@@ -405,15 +408,11 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
             if (_ruleRows.Count == 0)
             {
                 var close = await Task.Run(session.Close).ConfigureAwait(true);
-                if (close.DynamicSessionClosed || close.ExplicitRemovalSucceeded)
-                {
-                    session.Dispose();
-                    _session = null;
-                }
-
-                ShowNotice(close.Warnings.Count == 0
-                    ? "The last rule was removed and the empty dynamic WFP session was closed."
-                    : string.Join(" ", close.Warnings));
+                _ = ApplyCloseResult(
+                    session,
+                    close,
+                    "The last rule was removed and the empty dynamic WFP session was closed.",
+                    showDialog: true);
             }
             else
             {
@@ -446,16 +445,19 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
             return;
         }
 
-        var answer = MessageBox.Show(
-            Window.GetWindow(this),
-            $"Remove {_ruleRows.Count} Shackles WFP block rule{(_ruleRows.Count == 1 ? string.Empty : "s")}? Other firewall and WFP policy will remain in force.",
-            "Close WFP Blocking session",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning,
-            MessageBoxResult.No);
-        if (answer != MessageBoxResult.Yes)
+        if (_ruleRows.Count > 0)
         {
-            return;
+            var answer = MessageBox.Show(
+                Window.GetWindow(this),
+                $"Remove {_ruleRows.Count} Shackles WFP block rule{(_ruleRows.Count == 1 ? string.Empty : "s")}? Other firewall and WFP policy will remain in force.",
+                "Close WFP Blocking session",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (answer != MessageBoxResult.Yes)
+            {
+                return;
+            }
         }
 
         SetBusy(true);
@@ -481,34 +483,78 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
         }
 
         var result = await Task.Run(session.Close).ConfigureAwait(true);
-        if (result.ExplicitRemovalSucceeded)
+        _ = ApplyCloseResult(session, result, ClosedSessionNotice, showDialog: true);
+    }
+
+    // A session whose dynamic engine did not close stays owned here so Close can be
+    // retried; adding to it is blocked because its provider and sublayer may be gone.
+    private IReadOnlyList<string> ApplyCloseResult(
+        WfpSession session,
+        WfpCloseResult result,
+        string closedNotice,
+        bool showDialog)
+    {
+        var outcome = EvaluateCloseResult(result);
+        if (outcome.ClearRules)
         {
             _ruleRows.Clear();
         }
 
-        if (result.DynamicSessionClosed)
+        if (outcome.ReleaseSession)
         {
+            if (ReferenceEquals(_session, session))
+            {
+                _session = null;
+            }
+
+            _closeRetryRequired = false;
             session.Dispose();
-            _session = null;
-            _ruleRows.Clear();
             ShowNotice(result.Warnings.Count == 0
-                ? "All Shackles WFP filters were deleted and the dynamic session was closed."
+                ? closedNotice
                 : string.Join(" ", result.Warnings));
+            UpdateActionState();
+            return [];
         }
-        else
+
+        _closeRetryRequired = true;
+        var details =
+            string.Join(Environment.NewLine + Environment.NewLine, outcome.AttentionWarnings) +
+            Environment.NewLine + Environment.NewLine +
+            "Select Close session to retry. New rules cannot be added until this session closes.";
+        if (showDialog)
         {
-            var details = result.Warnings.Count == 0
-                ? "WFP did not confirm that the session closed."
-                : string.Join(Environment.NewLine + Environment.NewLine, result.Warnings);
             MessageBox.Show(
                 Window.GetWindow(this),
                 details,
                 "WFP cleanup needs attention",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
-            ShowNotice(details);
         }
+
+        ShowNotice(details);
+        UpdateActionState();
+        return outcome.AttentionWarnings;
     }
+
+    internal static WfpCloseOutcome EvaluateCloseResult(WfpCloseResult result)
+    {
+        if (result.DynamicSessionClosed)
+        {
+            return new WfpCloseOutcome(ReleaseSession: true, ClearRules: true, AttentionWarnings: []);
+        }
+
+        return new WfpCloseOutcome(
+            ReleaseSession: false,
+            ClearRules: result.ExplicitRemovalSucceeded,
+            AttentionWarnings: result.Warnings.Count == 0
+                ? ["WFP did not confirm that the dynamic session closed. Retry closing the policy."]
+                : result.Warnings);
+    }
+
+    internal sealed record WfpCloseOutcome(
+        bool ReleaseSession,
+        bool ClearRules,
+        IReadOnlyList<string> AttentionWarnings);
 
     private void SetBusy(bool value)
     {
@@ -523,10 +569,10 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
             return;
         }
 
-        var available = _hasRequiredIntegrity && _support?.IsAvailable == true;
+        var available = _isElevated && _support?.IsAvailable == true;
         PolicyEditorPanel.IsEnabled = available && !_isBusy;
-        AddRuleButton.IsEnabled = available && !_isBusy;
-        RefreshSupportButton.IsEnabled = _hasRequiredIntegrity && !_isBusy;
+        AddRuleButton.IsEnabled = available && !_isBusy && !_closeRetryRequired;
+        RefreshSupportButton.IsEnabled = _isElevated && !_isBusy;
         CloseSessionButton.IsEnabled = _session is not null && !_isBusy;
         ActiveRuleList.IsEnabled = !_isBusy;
         EmptyRulesText.Visibility = _ruleRows.Count == 0
@@ -538,10 +584,14 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
         SessionStateText.Text = _session is null
             ? "No active WFP session"
-            : $"{_ruleRows.Count} active block rule{(_ruleRows.Count == 1 ? string.Empty : "s")}";
+            : _closeRetryRequired
+                ? "WFP cleanup needs attention"
+                : $"{_ruleRows.Count} active block rule{(_ruleRows.Count == 1 ? string.Empty : "s")}";
         SessionDetailText.Text = _session is null
             ? "The first rule opens a dynamic engine session."
-            : $"Session {_session.SessionKey:N}. Normal close deletes every filter explicitly; BFE removes the dynamic session if Shackles exits unexpectedly.";
+            : _closeRetryRequired
+                ? $"Session {_session.SessionKey:N} did not close. Select Close session to retry; new rules cannot be added until it closes."
+                : $"Session {_session.SessionKey:N}. Normal close deletes every filter explicitly; BFE removes the dynamic session if Shackles exits unexpectedly.";
     }
 
     private void ShowNotice(string message) => NoticeText.Text = message;
@@ -568,6 +618,8 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
     internal static WfpBlockRuleOptions ValidateEditorRuleOptions(WfpBlockRuleOptions options)
     {
+        options = options with { ExecutablePath = PathInput.Clean(options.ExecutablePath) };
+
         // Validate the shared selectors first, then isolate each address field so errors identify
         // an editable control without guessing from a Windows or localized exception message.
         if (options.Directions == WfpTrafficDirection.None)
@@ -642,7 +694,7 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
 
         if (_isBusy)
         {
-            return ["WFP Blocking: wait for the current operation before closing the policy."];
+            return ["Wait for the current operation before closing the policy."];
         }
 
         var session = _session;
@@ -650,36 +702,13 @@ public sealed partial class WfpWorkspaceView : UserControl, IDisposable
         try
         {
             var result = await Task.Run(session.Close).ConfigureAwait(true);
-            if (result.ExplicitRemovalSucceeded)
-            {
-                _ruleRows.Clear();
-            }
-
-            if (result.DynamicSessionClosed)
-            {
-                _session = null;
-                session.Dispose();
-                _ruleRows.Clear();
-            }
-
-            var warnings = result.Warnings.Select(warning => $"WFP Blocking: {warning}").ToList();
-            if (!result.DynamicSessionClosed && warnings.Count == 0)
-            {
-                warnings.Add("WFP Blocking: session cleanup was not confirmed. Retry closing the policy.");
-            }
-
-            if (warnings.Count != 0)
-            {
-                ShowNotice(string.Join(Environment.NewLine, warnings));
-            }
-
-            return warnings;
+            // The window reports the returned warnings in its own cleanup dialog.
+            return ApplyCloseResult(session, result, ClosedSessionNotice, showDialog: false);
         }
         catch (Exception exception)
         {
-            var warning = $"WFP Blocking: {exception.Message}";
-            ShowNotice(warning);
-            return [warning];
+            ShowNotice(exception.Message);
+            return [exception.Message];
         }
         finally
         {

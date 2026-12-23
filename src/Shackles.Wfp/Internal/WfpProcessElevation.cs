@@ -5,7 +5,7 @@ namespace Shackles.Wfp.Internal;
 
 internal static class WfpProcessElevation
 {
-    internal static bool IsCurrentProcessHighIntegrity()
+    internal static bool IsCurrentProcessElevated()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -43,26 +43,26 @@ internal static class WfpProcessElevation
         }
     }
 
-    internal static void EnsureHighIntegrity()
+    internal static void EnsureElevated()
     {
         if (!OperatingSystem.IsWindows())
         {
             throw new WfpException(
-                WfpOperation.CheckIntegrity,
+                WfpOperation.CheckElevation,
                 "WFP Blocking is supported only on Windows.");
         }
 
-        if (!IsCurrentProcessHighIntegrity())
+        if (!IsCurrentProcessElevated())
         {
             throw new WfpException(
-                WfpOperation.CheckIntegrity,
+                WfpOperation.CheckElevation,
                 "WFP policy changes require an elevated Shackles process. Open the WFP workspace as administrator.");
         }
     }
 
     private static WfpException FromLastError(string detail) =>
         WfpException.FromNativeError(
-            WfpOperation.CheckIntegrity,
+            WfpOperation.CheckElevation,
             checked((uint)Marshal.GetLastWin32Error()),
             detail);
 }

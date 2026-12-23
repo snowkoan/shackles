@@ -14,10 +14,20 @@ public sealed class ElevatedApplicationLauncherTests
             @"C:\Program Files\Shackles\Shackles.exe", null, workspaceArgument);
 
         Assert.AreEqual(@"C:\Program Files\Shackles\Shackles.exe", startInfo.FileName);
-        Assert.AreEqual(Environment.CurrentDirectory, startInfo.WorkingDirectory);
+        Assert.AreEqual(@"C:\Program Files\Shackles", startInfo.WorkingDirectory);
         Assert.IsTrue(startInfo.UseShellExecute);
         Assert.AreEqual("runas", startInfo.Verb);
         CollectionAssert.AreEqual(new[] { workspaceArgument }, startInfo.ArgumentList.ToArray());
+    }
+
+    [TestMethod]
+    public void ApplicationLaunchStartsInTheApplicationDirectoryRatherThanTheCallerDirectory()
+    {
+        const string applicationDirectory = @"C:\Program Files\Shackles\";
+        var startInfo = ElevatedApplicationLauncher.CreateStartInfo(
+            @"C:\Program Files\Shackles\Shackles.exe", applicationDirectory, App.WfpWorkspaceArgument);
+
+        Assert.AreEqual(applicationDirectory, startInfo.WorkingDirectory);
     }
 
     [TestMethod]
@@ -31,6 +41,7 @@ public sealed class ElevatedApplicationLauncherTests
 
         CollectionAssert.AreEqual(
             new[] { assemblyPath, App.WespWorkspaceArgument }, startInfo.ArgumentList.ToArray());
+        Assert.AreEqual(applicationDirectory, startInfo.WorkingDirectory);
     }
 
     [TestMethod]
@@ -40,7 +51,7 @@ public sealed class ElevatedApplicationLauncherTests
             "dotnet.exe", AppContext.BaseDirectory, App.WfpWorkspaceArgument);
 
         Assert.AreEqual(System.IO.Path.Combine(AppContext.BaseDirectory, "Shackles.dll"), startInfo.ArgumentList[0]);
-        Assert.AreEqual(Environment.CurrentDirectory, startInfo.WorkingDirectory);
+        Assert.AreEqual(AppContext.BaseDirectory, startInfo.WorkingDirectory);
         Assert.AreEqual(App.WfpWorkspaceArgument, startInfo.ArgumentList[1]);
     }
 

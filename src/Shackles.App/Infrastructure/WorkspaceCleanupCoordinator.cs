@@ -17,6 +17,10 @@ internal static class WorkspaceCleanupCoordinator
         }
     }
 
+    /// <summary>
+    /// Closes every workspace even when an earlier one fails, and prefixes each returned
+    /// warning with that workspace's name. Workspaces must therefore return unprefixed warnings.
+    /// </summary>
     public static async Task<IReadOnlyList<string>> CloseAsync(
         IEnumerable<(string Name, Func<Task<IReadOnlyList<string>>> Close)> workspaces)
     {
